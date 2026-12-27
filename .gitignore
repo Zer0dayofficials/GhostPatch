@@ -1,0 +1,6 @@
+build/
+*.o
+*.elf
+dist/
+PS5-Projects/
+ps5-payload-sdk/

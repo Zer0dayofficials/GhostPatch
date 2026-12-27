@@ -1,0 +1,1137 @@
+#include "web.h"
+
+#include <arpa/inet.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
+#include <ps5/kernel.h>
+
+#include "cr_log.h"
+#include "game_patch.h"
+#include "patch_engine.h"
+#include "gpu_dma.h"
+#include "mem_backend.h"
+#include "target.h"
+#include "version.h"
+#include "web_index.h"
+#include "xolist.h"
+
+#define PATCH_FILE_MAX (4u * 1024u * 1024u)
+#define PATCH_MAX_ENTRIES 128
+#define PATCH_MAX_FILES 32
+
+static const char *const g_roots[] = {
+    CR_PATCH_ROOT,
+    "/data/cheatrunner/patches",
+    "/data/elf-arsenal/patches",
+};
+#define ROOT_COUNT ((int)(sizeof g_roots / sizeof g_roots[0]))
+
+/* ---- JSON/string builder --------------------------------------------- */
+
+typedef struct {
+    char  *buf;
+    size_t len, cap;
+    int    oom;
+} sb_t;
+
+static void sb_init(sb_t *s)
+{
+    s->cap = 4096;
+    s->len = 0;
+    s->oom = 0;
+    s->buf = (char *)malloc(s->cap);
+    if (!s->buf) s->oom = 1;
+    else s->buf[0] = '\0';
+}
+
+static void sb_free(sb_t *s)
+{
+    free(s->buf);
+    s->buf = NULL;
+    s->len = s->cap = 0;
+}
+
+static int sb_reserve(sb_t *s, size_t extra)
+{
+    if (s->oom) return -1;
+    if (s->len + extra + 1 <= s->cap) return 0;
+    size_t cap = s->cap;
+    while (cap < s->len + extra + 1) cap *= 2;
+    char *n = (char *)realloc(s->buf, cap);
+    if (!n) { s->oom = 1; return -1; }
+    s->buf = n;
+    s->cap = cap;
+    return 0;
+}
+
+static void sb_putm(sb_t *s, const char *p, size_t n)
+{
+    if (sb_reserve(s, n) != 0) return;
+    memcpy(s->buf + s->len, p, n);
+    s->len += n;
+    s->buf[s->len] = '\0';
+}
+
+static void sb_puts(sb_t *s, const char *p)
+{
+    if (p) sb_putm(s, p, strlen(p));
+}
+
+static void sb_printf(sb_t *s, const char *fmt, ...)
+{
+    char tmp[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    if (n > 0) sb_putm(s, tmp, (size_t)n < sizeof tmp ? (size_t)n : sizeof tmp - 1);
+}
+
+static void sb_json_str(sb_t *s, const char *p)
+{
+    sb_puts(s, "\"");
+    for (const unsigned char *q = (const unsigned char *)(p ? p : ""); *q; q++) {
+        switch (*q) {
+        case '"': sb_puts(s, "\\\""); break;
+        case '\\': sb_puts(s, "\\\\"); break;
+        case '\n': sb_puts(s, "\\n"); break;
+        case '\r': sb_puts(s, "\\r"); break;
+        case '\t': sb_puts(s, "\\t"); break;
+        default:
+            if (*q < 0x20) sb_printf(s, "\\u%04x", *q);
+            else sb_putm(s, (const char *)q, 1);
+        }
+    }
+    sb_puts(s, "\"");
+}
+
+/* ---- small helpers --------------------------------------------------- */
+
+static char *read_text_file(const char *path, size_t *len_out)
+{
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    long n = ftell(f);
+    if (n <= 0 || (unsigned long)n > PATCH_FILE_MAX) { fclose(f); return NULL; }
+    if (fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    char *b = (char *)malloc((size_t)n + 1);
+    if (!b) { fclose(f); return NULL; }
+    if (fread(b, 1, (size_t)n, f) != (size_t)n) { free(b); fclose(f); return NULL; }
+    b[n] = '\0';
+    fclose(f);
+    if (len_out) *len_out = (size_t)n;
+    return b;
+}
+
+static int ends_with_ci(const char *s, const char *suf)
+{
+    size_t a = strlen(s), b = strlen(suf);
+    return a >= b && strcasecmp(s + a - b, suf) == 0;
+}
+
+static int allowed_xml_path(const char *path)
+{
+    if (!path || !*path || strstr(path, "..") || strlen(path) >= 500) return 0;
+    if (!ends_with_ci(path, ".xml")) return 0;
+    for (int i = 0; i < ROOT_COUNT; i++) {
+        size_t n = strlen(g_roots[i]);
+        if (!strncmp(path, g_roots[i], n) && path[n] == '/') return 1;
+    }
+    return 0;
+}
+
+static int url_decode(const char *src, char *out, size_t cap)
+{
+    size_t o = 0;
+    if (!cap) return -1;
+    for (const char *p = src; *p && o + 1 < cap; p++) {
+        if (*p == '+') out[o++] = ' ';
+        else if (*p == '%' && isxdigit((unsigned char)p[1]) && isxdigit((unsigned char)p[2])) {
+            int h = isdigit((unsigned char)p[1]) ? p[1] - '0' : (tolower((unsigned char)p[1]) - 'a' + 10);
+            int l = isdigit((unsigned char)p[2]) ? p[2] - '0' : (tolower((unsigned char)p[2]) - 'a' + 10);
+            out[o++] = (char)(h << 4 | l);
+            p += 2;
+        } else {
+            out[o++] = *p;
+        }
+    }
+    out[o] = '\0';
+    return 0;
+}
+
+static int param_get(const char *query, const char *key, char *out, size_t cap)
+{
+    if (out && cap) out[0] = '\0';
+    if (!query) return 0;
+    size_t klen = strlen(key);
+    const char *p = query;
+    while (*p) {
+        const char *amp = strchr(p, '&');
+        size_t len = amp ? (size_t)(amp - p) : strlen(p);
+        if (len > klen && !strncmp(p, key, klen) && p[klen] == '=') {
+            char raw[1024];
+            size_t vlen = len - klen - 1;
+            if (vlen >= sizeof raw) vlen = sizeof raw - 1;
+            memcpy(raw, p + klen + 1, vlen);
+            raw[vlen] = '\0';
+            url_decode(raw, out, cap);
+            return 1;
+        }
+        if (!amp) break;
+        p = amp + 1;
+    }
+    return 0;
+}
+
+static int parse_int_param(const char *query, const char *key, int def)
+{
+    char v[32];
+    if (!param_get(query, key, v, sizeof v) || !v[0]) return def;
+    return atoi(v);
+}
+
+static uint64_t parse_hex_param(const char *query, const char *key, int *ok)
+{
+    char v[64];
+    *ok = 0;
+    if (!param_get(query, key, v, sizeof v) || !v[0]) return 0;
+    char *end = NULL;
+    uint64_t x = strtoull(v, &end, 0);
+    if (end == v) return 0;
+    *ok = 1;
+    return x;
+}
+
+static void clflush_range(const void *p, size_t n)
+{
+    const volatile uint8_t *b = (const volatile uint8_t *)p;
+    for (size_t i = 0; i < n; i += 64)
+        __asm__ volatile("clflush (%0)" ::"r"(b + i) : "memory");
+    __asm__ volatile("mfence" ::: "memory");
+}
+
+/* ---- persistent GPU state ------------------------------------------- */
+
+static gpu_dma_t *g_gpu;
+static int g_gpu_fatal;
+static pthread_mutex_t g_gpu_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+/* Caller holds g_gpu_mtx. */
+static int gpu_ready_locked(void)
+{
+    if (g_gpu_fatal) return -1;
+    if (!g_gpu) {
+        g_gpu = gpu_dma_open();
+        if (!g_gpu) {
+            cr_log("GPU open failed");
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static void gpu_finish_locked(void)
+{
+    if (g_gpu && !gpu_dma_fatal(g_gpu)) gpu_dma_reset(g_gpu);
+    if (g_gpu && gpu_dma_fatal(g_gpu)) {
+        g_gpu_fatal = 1;
+        cr_log("GPU DMA is in a fatal state: restart the PS5 before more GPU work");
+    }
+}
+
+enum {
+    CR_BACKEND_AUTO = 0,
+    CR_BACKEND_GPU = 1,
+    CR_BACKEND_DMAP = 2,
+};
+
+static int backend_from_name(const char *s)
+{
+    if (!s || !s[0] || !strcasecmp(s, "auto")) return CR_BACKEND_AUTO;
+    if (!strcasecmp(s, "gpu")) return CR_BACKEND_GPU;
+    if (!strcasecmp(s, "dmap") || !strcasecmp(s, "cpu")) return CR_BACKEND_DMAP;
+    return -1;
+}
+
+typedef struct {
+    gpu_dma_t *gpu;
+    pid_t      pid;
+    int        use_dmap;
+} memctx_t;
+
+static int mread(void *ctx, uint64_t va, void *buf, size_t len)
+{
+    memctx_t *m = (memctx_t *)ctx;
+    if (m->use_dmap) return cr_dmap_read(m->pid, va, buf, len);
+    return gpu_dma_read_va(m->gpu, m->pid, va, buf, len);
+}
+static int mwrite(void *ctx, uint64_t va, const void *buf, size_t len)
+{
+    memctx_t *m = (memctx_t *)ctx;
+    if (m->use_dmap) return cr_dmap_write(m->pid, va, buf, len);
+    return gpu_dma_write_va(m->gpu, m->pid, va, buf, len);
+}
+static int mxo(void *ctx, uint64_t va, int *is_xo)
+{
+    memctx_t *m = (memctx_t *)ctx;
+    return cr_page_xo(m->pid, va, is_xo);
+}
+
+/* ---- patch scanning / applying -------------------------------------- */
+
+typedef struct {
+    char paths[PATCH_MAX_FILES][512];
+    int  count;
+} filelist_t;
+
+static void scan_xml_dir(const char *dir, int depth, filelist_t *list)
+{
+    if (depth > 3 || list->count >= PATCH_MAX_FILES) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) && list->count < PATCH_MAX_FILES) {
+        if (e->d_name[0] == '.') continue;
+        char p[512];
+        if (snprintf(p, sizeof p, "%s/%s", dir, e->d_name) >= (int)sizeof p) continue;
+        struct stat st;
+        if (stat(p, &st) != 0) continue;
+        if (S_ISDIR(st.st_mode)) {
+            scan_xml_dir(p, depth + 1, list);
+        } else if (S_ISREG(st.st_mode) && ends_with_ci(e->d_name, ".xml")) {
+            int dup = 0;
+            for (int i = 0; i < list->count; i++)
+                if (!strcmp(list->paths[i], p)) { dup = 1; break; }
+            if (!dup) snprintf(list->paths[list->count++], 512, "%s", p);
+        }
+    }
+    closedir(d);
+}
+
+static void target_json(sb_t *sb, const cr_target_t *t)
+{
+    sb_puts(sb, "{\"running\":true,\"pid\":");
+    sb_printf(sb, "%d", (int)t->pid);
+    sb_puts(sb, ",\"titleId\":"); sb_json_str(sb, t->title);
+    sb_puts(sb, ",\"version\":"); sb_json_str(sb, t->version);
+    sb_puts(sb, ",\"exe\":"); sb_json_str(sb, t->exe_path);
+    sb_printf(sb, ",\"base\":\"0x%llx\",\"size\":\"0x%llx\"}",
+              (unsigned long long)t->base, (unsigned long long)t->size);
+}
+
+static void handle_status(const char *query, sb_t *sb, int *status)
+{
+    (void)query;
+    *status = 200;
+    cr_target_t t;
+    char err[160] = "";
+    int running = cr_target_resolve(&t, err, sizeof err) == 0;
+    sb_puts(sb, "{\"ok\":true,\"version\":");
+    sb_json_str(sb, CR_VERSION);
+    sb_printf(sb, ",\"firmware\":\"0x%08x\"", kernel_get_fw_version());
+    sb_puts(sb, ",\"gpu\":");
+    if (g_gpu_fatal) sb_puts(sb, "\"fatal\"");
+    else if (g_gpu) sb_puts(sb, "\"ready\"");
+    else sb_puts(sb, "\"idle\"");
+    sb_puts(sb, ",\"gpuFatal\":");
+    sb_puts(sb, g_gpu_fatal ? "true" : "false");
+    sb_puts(sb, ",\"game\":");
+    if (running) target_json(sb, &t);
+    else {
+        sb_puts(sb, "{\"running\":false,\"error\":");
+        sb_json_str(sb, err);
+        sb_puts(sb, "}");
+    }
+    sb_puts(sb, "}");
+}
+
+static void handle_patches(const char *query, sb_t *sb, int *status)
+{
+    (void)query;
+    *status = 200;
+    cr_target_t t;
+    char err[160] = "";
+    if (cr_target_resolve(&t, err, sizeof err) != 0) {
+        sb_puts(sb, "{\"ok\":false,\"error\":");
+        sb_json_str(sb, err);
+        sb_puts(sb, "}");
+        return;
+    }
+    filelist_t *files = (filelist_t *)calloc(1, sizeof *files);
+    if (!files) {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"out of memory\"}");
+        return;
+    }
+    for (int r = 0; r < ROOT_COUNT; r++) scan_xml_dir(g_roots[r], 0, files);
+
+    sb_puts(sb, "{\"ok\":true,\"target\":");
+    target_json(sb, &t);
+    sb_puts(sb, ",\"patchDirs\":[");
+    for (int r = 0; r < ROOT_COUNT; r++) {
+        if (r) sb_puts(sb, ",");
+        sb_json_str(sb, g_roots[r]);
+    }
+    sb_puts(sb, "],\"patches\":[");
+    int emitted = 0;
+    for (int f = 0; f < files->count && emitted < PATCH_MAX_ENTRIES; f++) {
+        char *xml = read_text_file(files->paths[f], NULL);
+        if (!xml) continue;
+        gp_strip_comments(xml);
+        if (!strstr(xml, "<TitleID") || !gp_title_ok(xml, t.title)) {
+            free(xml);
+            continue;
+        }
+        int nmeta = gp_count(xml);
+        for (int i = 0; i < nmeta && emitted < PATCH_MAX_ENTRIES; i++) {
+            gp_meta_t m;
+            if (gp_meta(xml, i, &m) != 0) continue;
+            gp_line_t *lines = NULL;
+            char lerr[160] = "";
+            int nl = gp_lines(xml, i, &lines, lerr, sizeof lerr);
+            int version_ok = gp_version_ok(m.app_ver, t.version[0] ? t.version : NULL, NULL);
+            int elf_ok = gp_elf_ok(m.app_elf, t.exe_path);
+            int is_mod = gp_elf_is_module(m.app_elf);
+            if (emitted) sb_puts(sb, ",");
+            emitted++;
+            sb_puts(sb, "{\"file\":");
+            sb_json_str(sb, files->paths[f]);
+            sb_printf(sb, ",\"index\":%d,\"name\":", i);
+            sb_json_str(sb, m.name[0] ? m.name : m.title);
+            sb_puts(sb, ",\"title\":"); sb_json_str(sb, m.title);
+            sb_puts(sb, ",\"author\":"); sb_json_str(sb, m.author);
+            sb_puts(sb, ",\"note\":"); sb_json_str(sb, m.note);
+            sb_puts(sb, ",\"appVer\":"); sb_json_str(sb, m.app_ver);
+            sb_puts(sb, ",\"appElf\":"); sb_json_str(sb, m.app_elf);
+            sb_printf(sb, ",\"hasImageBase\":%s,\"imageBase\":\"0x%llx\"",
+                      m.has_imagebase ? "true" : "false",
+                      (unsigned long long)m.imagebase);
+            sb_printf(sb, ",\"lines\":%d,\"valid\":%s,\"error\":",
+                      nl > 0 ? nl : 0, nl > 0 ? "true" : "false");
+            sb_json_str(sb, nl > 0 ? "" : lerr);
+            sb_printf(sb, ",\"versionMatch\":%s,\"elfMatch\":%s,\"module\":%s,\"compatible\":%s}",
+                      version_ok ? "true" : "false", elf_ok ? "true" : "false",
+                      is_mod ? "true" : "false",
+                      (nl > 0 && version_ok && elf_ok && !is_mod) ? "true" : "false");
+            free(lines);
+        }
+        free(xml);
+    }
+    sb_puts(sb, "]}");
+    free(files);
+}
+
+static int apply_one(const char *file, int meta_index, int dry_run, int allow_code,
+                     int req_backend, gp_result_t *res, char *msg, size_t msg_cap,
+                     const char **used_backend)
+{
+    if (used_backend) *used_backend = "?";
+    if (msg && msg_cap) msg[0] = '\0';
+    if (!allowed_xml_path(file)) {
+        snprintf(msg, msg_cap, "patch file not in an allowed patch folder");
+        return -1;
+    }
+    cr_target_t t;
+    char terr[160] = "";
+    if (cr_target_resolve(&t, terr, sizeof terr) != 0) {
+        snprintf(msg, msg_cap, "%s", terr);
+        return -1;
+    }
+    char *xml = read_text_file(file, NULL);
+    if (!xml) {
+        snprintf(msg, msg_cap, "cannot read patch file");
+        return -1;
+    }
+    gp_strip_comments(xml);
+    if (!gp_title_ok(xml, t.title)) {
+        snprintf(msg, msg_cap, "patch is not for title %s", t.title);
+        free(xml);
+        return -1;
+    }
+    int nmeta = gp_count(xml);
+    if (meta_index < 0 || meta_index >= nmeta) {
+        snprintf(msg, msg_cap, "metadata index %d out of range (%d entries)", meta_index, nmeta);
+        free(xml);
+        return -1;
+    }
+    gp_meta_t meta;
+    if (gp_meta(xml, meta_index, &meta) != 0) {
+        snprintf(msg, msg_cap, "cannot read metadata %d", meta_index);
+        free(xml);
+        return -1;
+    }
+    if (gp_elf_is_module(meta.app_elf)) {
+        snprintf(msg, msg_cap, "%s is a module; only the main executable is supported", meta.app_elf);
+        free(xml);
+        return -1;
+    }
+    if (!gp_version_ok(meta.app_ver, t.version[0] ? t.version : NULL, NULL)) {
+        snprintf(msg, msg_cap, "AppVer %s does not match game %s",
+                 meta.app_ver[0] ? meta.app_ver : "?", t.version[0] ? t.version : "?");
+        free(xml);
+        return -1;
+    }
+    if (!gp_elf_ok(meta.app_elf, t.exe_path)) {
+        snprintf(msg, msg_cap, "AppElf %s does not match %s",
+                 meta.app_elf[0] ? meta.app_elf : "?", t.exe_path);
+        free(xml);
+        return -1;
+    }
+    char lerr[256] = "";
+    gp_line_t *lines = NULL;
+    int nlines = gp_lines(xml, meta_index, &lines, lerr, sizeof lerr);
+    if (nlines <= 0) {
+        snprintf(msg, msg_cap, "patch parse failed: %s", lerr);
+        free(xml);
+        return -1;
+    }
+    cr_log("apply %s [%d] \"%s\" title=%s ver=%s dry_run=%d allow_code=%d backend=%s",
+           file, meta_index, meta.name, t.title, t.version[0] ? t.version : "?",
+           dry_run, allow_code,
+           req_backend == CR_BACKEND_GPU ? "gpu" : req_backend == CR_BACKEND_DMAP ? "dmap" : "auto");
+
+    pthread_mutex_lock(&g_gpu_mtx);
+    int rc = -1;
+    int use_dmap = 0, use_gpu = 0;
+    if (req_backend == CR_BACKEND_DMAP) {
+        use_dmap = 1;
+    } else if (gpu_ready_locked() == 0) {
+        use_gpu = 1;
+    } else if (req_backend == CR_BACKEND_AUTO) {
+        use_dmap = 1;
+    }
+    if (req_backend == CR_BACKEND_GPU && !use_gpu) {
+        snprintf(msg, msg_cap, "GPU DMA unavailable%s", g_gpu_fatal ? " (fatal; restart PS5)" : "");
+    } else if (use_dmap && !cr_dmap_available()) {
+        snprintf(msg, msg_cap, "DMAP base unavailable");
+    } else if (!use_gpu && !use_dmap) {
+        snprintf(msg, msg_cap, "no memory backend available");
+    } else {
+        memctx_t mc = { use_gpu ? g_gpu : NULL, t.pid, use_dmap };
+        gp_mem_ops_t ops = { &mc, mread, mwrite, mxo };
+        gp_plan_t plan;
+        char perr[256] = "";
+        if (gp_plan_build(&ops, t.base, t.size, &meta, lines, nlines, allow_code,
+                          NULL, NULL, &plan, perr, sizeof perr) != 0) {
+            cr_log("plan failed: %s", perr);
+            snprintf(msg, msg_cap, "plan failed: %s", perr);
+        } else if (use_dmap && plan.xo_writes) {
+            snprintf(msg, msg_cap,
+                     "DMAP cannot touch execute-only pages (%d writes): use GPU backend or add the game id to the XO exemption list and relaunch the game",
+                     plan.xo_writes);
+            gp_plan_free(&plan);
+        } else {
+            if (used_backend) *used_backend = use_dmap ? "dmap" : "gpu";
+            char aerr[256] = "";
+            if (gp_plan_apply(&ops, &plan, dry_run, NULL, NULL, res, aerr, sizeof aerr) == 0) {
+                rc = 0;
+                cr_log("%s [%s]: %d writes, %d bytes, %d XO",
+                       dry_run ? "dry-run OK" : "apply OK", use_dmap ? "dmap" : "gpu",
+                       res->writes, res->bytes, res->xo_writes);
+                snprintf(msg, msg_cap, "%s [%s]: %d writes, %d bytes, %d on XO pages",
+                         dry_run ? "Dry-run OK" : "Applied", use_dmap ? "dmap" : "gpu",
+                         res->writes, res->bytes, res->xo_writes);
+            } else {
+                cr_log("apply failed: %s", aerr);
+                snprintf(msg, msg_cap, "apply failed: %s", aerr);
+            }
+            gp_plan_free(&plan);
+        }
+        if (use_gpu) gpu_finish_locked();
+    }
+    pthread_mutex_unlock(&g_gpu_mtx);
+    free(lines);
+    free(xml);
+    return rc;
+}
+
+static void handle_apply(const char *query, sb_t *sb, int *status)
+{
+    *status = 200;
+    char file[512] = "";
+    if (!param_get(query, "file", file, sizeof file)) {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"missing file\"}");
+        return;
+    }
+    int meta = parse_int_param(query, "meta", -1);
+    if (meta < 0) {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"missing meta index\"}");
+        return;
+    }
+    int dry_run = parse_int_param(query, "dry_run", 0) != 0;
+    int allow_code = parse_int_param(query, "allow_code", 0) != 0;
+    char bname[16] = "";
+    param_get(query, "backend", bname, sizeof bname);
+    int backend = backend_from_name(bname);
+    if (backend < 0) {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"backend must be auto, gpu or dmap\"}");
+        return;
+    }
+    gp_result_t res;
+    memset(&res, 0, sizeof res);
+    char msg[512] = "";
+    const char *used = "?";
+    int rc = apply_one(file, meta, dry_run, allow_code, backend, &res, msg, sizeof msg, &used);
+    sb_puts(sb, "{\"ok\":");
+    sb_puts(sb, rc == 0 ? "true" : "false");
+    sb_puts(sb, ",\"message\":"); sb_json_str(sb, msg);
+    sb_puts(sb, ",\"backend\":"); sb_json_str(sb, used);
+    sb_puts(sb, ",\"result\":{");
+    sb_printf(sb, "\"writes\":%d,\"bytes\":%d,\"xoWrites\":%d,\"dryRun\":%s}",
+              res.writes, res.bytes, res.xo_writes, res.dry_run ? "true" : "false");
+    char *tail = (char *)malloc(8192);
+    if (tail) {
+        cr_log_tail(tail, 8192);
+        sb_puts(sb, ",\"log\":"); sb_json_str(sb, tail);
+        free(tail);
+    }
+    sb_puts(sb, "}");
+}
+
+static void handle_selftest(const char *query, sb_t *sb, int *status)
+{
+    (void)query;
+    *status = 200;
+    const size_t len = 0x4000;
+    uint8_t *buf = (uint8_t *)mmap(NULL, 0x10000, PROT_READ | PROT_WRITE,
+                                   MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (buf == MAP_FAILED) {
+        sb_puts(sb, "{\"ok\":false,\"message\":\"mmap failed\"}");
+        return;
+    }
+    uint8_t *got = (uint8_t *)malloc(0x10000);
+    uint8_t *w = (uint8_t *)malloc(0x10000);
+    int fails = 0;
+    char msg[256] = "";
+    pthread_mutex_lock(&g_gpu_mtx);
+    if (gpu_ready_locked() != 0 || !got || !w) {
+        snprintf(msg, sizeof msg, "GPU DMA unavailable%s", g_gpu_fatal ? " (fatal)" : "");
+        fails = 1;
+    } else {
+        for (size_t i = 0; i < len; i++) buf[i] = (uint8_t)(i * 37u + 11u);
+        for (int round = 0; round < 3 && !fails; round++) {
+            size_t off = (size_t)(round * 0x2000);
+            clflush_range(buf + off, len);
+            if (gpu_dma_read_va(g_gpu, getpid(), (uint64_t)(uintptr_t)(buf + off), got, len) != 0 ||
+                memcmp(got, buf + off, len) != 0) {
+                snprintf(msg, sizeof msg, "round %d: GPU read mismatch", round);
+                fails = 1;
+                break;
+            }
+            for (size_t i = 0; i < len; i++) w[i] = (uint8_t)(buf[off + i] ^ 0xA5u ^ (uint8_t)round);
+            if (gpu_dma_write_va(g_gpu, getpid(), (uint64_t)(uintptr_t)(buf + off), w, len) != 0 ||
+                gpu_dma_read_va(g_gpu, getpid(), (uint64_t)(uintptr_t)(buf + off), got, len) != 0 ||
+                memcmp(got, w, len) != 0) {
+                snprintf(msg, sizeof msg, "round %d: GPU write/readback mismatch", round);
+                fails = 1;
+                break;
+            }
+            clflush_range(buf + off, len);
+            if (memcmp(buf + off, w, len) != 0) {
+                snprintf(msg, sizeof msg, "round %d: CPU view differs after GPU write", round);
+                fails = 1;
+                break;
+            }
+        }
+        if (!fails) snprintf(msg, sizeof msg, "GPU DMA read/write through alias PTE works");
+        cr_log("selftest: %s", msg);
+        gpu_finish_locked();
+    }
+    pthread_mutex_unlock(&g_gpu_mtx);
+    free(got);
+    free(w);
+    munmap(buf, 0x10000);
+    sb_puts(sb, "{\"ok\":");
+    sb_puts(sb, fails ? "false" : "true");
+    sb_puts(sb, ",\"message\":"); sb_json_str(sb, msg);
+    sb_puts(sb, "}");
+}
+
+static void handle_read(const char *query, sb_t *sb, int *status)
+{
+    *status = 200;
+    int ok = 0;
+    uint64_t va = parse_hex_param(query, "va", &ok);
+    int len = parse_int_param(query, "len", 64);
+    if (!ok || len <= 0 || len > 4096) {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"need va=0x... and len=1..4096\"}");
+        return;
+    }
+    cr_target_t t;
+    char err[160] = "";
+    if (cr_target_resolve(&t, err, sizeof err) != 0) {
+        sb_puts(sb, "{\"ok\":false,\"error\":"); sb_json_str(sb, err); sb_puts(sb, "}");
+        return;
+    }
+    uint8_t *b = (uint8_t *)malloc((size_t)len);
+    int rc = -1;
+    pthread_mutex_lock(&g_gpu_mtx);
+    if (b && gpu_ready_locked() == 0) rc = gpu_dma_read_va(g_gpu, t.pid, va, b, (size_t)len);
+    if (rc == 0) gpu_finish_locked();
+    else if (g_gpu && gpu_dma_fatal(g_gpu)) g_gpu_fatal = 1;
+    pthread_mutex_unlock(&g_gpu_mtx);
+    if (rc != 0) {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"GPU read failed\"}");
+    } else {
+        sb_puts(sb, "{\"ok\":true,\"va\":\"0x");
+        sb_printf(sb, "%llx\",\"hex\":\"", (unsigned long long)va);
+        for (int i = 0; i < len; i++) sb_printf(sb, "%02x", b[i]);
+        sb_puts(sb, "\"}");
+    }
+    free(b);
+}
+
+static void handle_write(const char *query, sb_t *sb, int *status)
+{
+    *status = 200;
+    int ok = 0;
+    uint64_t va = parse_hex_param(query, "va", &ok);
+    char hs[4096];
+    if (!ok || !param_get(query, "hex", hs, sizeof hs)) {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"need va=0x... and hex=...\"}");
+        return;
+    }
+    int allow_code = parse_int_param(query, "allow_code", 0) != 0;
+    uint8_t data[2048];
+    int n = 0;
+    for (const char *p = hs; p[0] && p[1] && n < (int)sizeof data; ) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!p[0] || !p[1]) break;
+        int h = isxdigit((unsigned char)p[0]) ? (isdigit((unsigned char)p[0]) ? p[0] - '0' : tolower((unsigned char)p[0]) - 'a' + 10) : -1;
+        int l = isxdigit((unsigned char)p[1]) ? (isdigit((unsigned char)p[1]) ? p[1] - '0' : tolower((unsigned char)p[1]) - 'a' + 10) : -1;
+        if (h < 0 || l < 0) { n = -1; break; }
+        data[n++] = (uint8_t)(h << 4 | l);
+        p += 2;
+    }
+    if (n <= 0) {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"bad hex\"}");
+        return;
+    }
+    cr_target_t t;
+    char err[160] = "";
+    if (cr_target_resolve(&t, err, sizeof err) != 0) {
+        sb_puts(sb, "{\"ok\":false,\"error\":"); sb_json_str(sb, err); sb_puts(sb, "}");
+        return;
+    }
+    char bname[16] = "";
+    param_get(query, "backend", bname, sizeof bname);
+    int backend = backend_from_name(bname);
+    if (backend < 0) {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"backend must be auto, gpu or dmap\"}");
+        return;
+    }
+    pthread_mutex_lock(&g_gpu_mtx);
+    int rc = -1;
+    int use_dmap = 0, use_gpu = 0;
+    if (backend == CR_BACKEND_DMAP) use_dmap = 1;
+    else if (gpu_ready_locked() == 0) use_gpu = 1;
+    else if (backend == CR_BACKEND_AUTO) use_dmap = 1;
+    if (use_dmap && !cr_dmap_available()) use_dmap = 0;
+    if (use_gpu || use_dmap) {
+        if (backend == CR_BACKEND_DMAP) use_dmap = 1;
+        int xo = 0;
+        if (cr_page_xo(t.pid, va, &xo) == 0 && xo && !allow_code) {
+            cr_log("write refused: 0x%llx is execute-only (set allow_code=1)", (unsigned long long)va);
+        } else if (use_dmap) {
+            if (cr_dmap_write(t.pid, va, data, (size_t)n) == 0) {
+                uint8_t chk[2048];
+                rc = (cr_dmap_read(t.pid, va, chk, (size_t)n) == 0 &&
+                      !memcmp(chk, data, (size_t)n)) ? 0 : -1;
+            }
+        } else {
+            if (gpu_dma_write_va(g_gpu, t.pid, va, data, (size_t)n) == 0) {
+                uint8_t chk[2048];
+                rc = (gpu_dma_read_va(g_gpu, t.pid, va, chk, (size_t)n) == 0 &&
+                      !memcmp(chk, data, (size_t)n)) ? 0 : -1;
+            }
+        }
+        if (use_gpu) gpu_finish_locked();
+    }
+    pthread_mutex_unlock(&g_gpu_mtx);
+    if (rc == 0) {
+        cr_log("write OK [%s]: %d bytes at 0x%llx", use_dmap ? "dmap" : "gpu", n,
+               (unsigned long long)va);
+        sb_puts(sb, "{\"ok\":true,\"message\":\"written and verified\",\"backend\":");
+        sb_json_str(sb, use_dmap ? "dmap" : "gpu");
+        sb_puts(sb, "}");
+    } else {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"write/verify failed\"}");
+    }
+}
+
+static int game_self_path(const cr_target_t *t, char *out, size_t cap)
+{
+    static const char *const names[] = { "eboot.bin", "tllr-boot.bin" };
+    for (int i = 0; i < 2; i++) {
+        snprintf(out, cap, "/mnt/sandbox/pfsmnt/%s/%s", t->sandbox_dir, names[i]);
+        if (access(out, R_OK) == 0) return 0;
+    }
+    if (t->exe_path[0] == '/' && access(t->exe_path, R_OK) == 0) {
+        snprintf(out, cap, "%s", t->exe_path);
+        return 0;
+    }
+    out[0] = '\0';
+    return -1;
+}
+
+static void handle_exempt(const char *method, const char *query, sb_t *sb, int *status)
+{
+    *status = 200;
+    cr_target_t t;
+    char terr[160] = "";
+    int running = cr_target_resolve(&t, terr, sizeof terr) == 0;
+    char self_path[512] = "";
+    uint64_t gid = 0;
+    int id_ok = 0;
+    char id_err[160] = "";
+    if (running && game_self_path(&t, self_path, sizeof self_path) == 0 &&
+        cr_self_program_id(self_path, &gid, id_err, sizeof id_err) == 0)
+        id_ok = 1;
+
+    int action_ok = 1;
+    char action_msg[256] = "";
+    int action_slot = -1;
+    int action_added = 0, action_already = 0, action_removed = 0;
+    if (!strcmp(method, "POST")) {
+        char action[16] = "";
+        if (!param_get(query, "action", action, sizeof action) || !action[0])
+            snprintf(action_msg, sizeof action_msg, "missing action (add or remove)"), action_ok = 0;
+        else if (!running)
+            snprintf(action_msg, sizeof action_msg, "no running game"), action_ok = 0;
+        else if (!id_ok)
+            snprintf(action_msg, sizeof action_msg, "%s", id_err[0] ? id_err : "cannot read game SELF id"), action_ok = 0;
+        else {
+            char xerr[192] = "";
+            if (!strcasecmp(action, "add")) {
+                int rc = cr_xolist_add(gid, &action_slot, xerr, sizeof xerr);
+                if (rc == 0) {
+                    action_added = 1;
+                    snprintf(action_msg, sizeof action_msg,
+                             "id added at slot %d: close and relaunch the game for the exemption to apply", action_slot);
+                    cr_log("exempt add %016llx slot %d (count now %d)", (unsigned long long)gid, action_slot,
+                           cr_xolist_count());
+                } else if (rc == 1) {
+                    action_already = 1;
+                    snprintf(action_msg, sizeof action_msg, "id already in the list at slot %d", action_slot);
+                } else {
+                    action_ok = 0;
+                    snprintf(action_msg, sizeof action_msg, "%s", xerr[0] ? xerr : "add failed");
+                }
+            } else if (!strcasecmp(action, "remove")) {
+                if (cr_xolist_remove_last(gid, xerr, sizeof xerr) == 0) {
+                    action_removed = 1;
+                    snprintf(action_msg, sizeof action_msg, "id removed from the end of the list");
+                    cr_log("exempt remove %016llx (count now %d)", (unsigned long long)gid, cr_xolist_count());
+                } else {
+                    action_ok = 0;
+                    snprintf(action_msg, sizeof action_msg, "%s", xerr[0] ? xerr : "remove failed");
+                }
+            } else {
+                action_ok = 0;
+                snprintf(action_msg, sizeof action_msg, "unknown action; use add or remove");
+            }
+        }
+    }
+
+    uint64_t ids[CR_XOLIST_MAX];
+    int n = cr_xolist_ids(ids, CR_XOLIST_MAX);
+    int slot = -1;
+    int on_list = 0;
+    if (id_ok && n >= 0) on_list = cr_xolist_find(gid, &slot) == 1;
+
+    sb_puts(sb, "{\"ok\":");
+    sb_puts(sb, action_ok ? "true" : "false");
+    if (!action_ok) {
+        sb_puts(sb, ",\"error\":");
+        sb_json_str(sb, action_msg);
+    }
+    sb_puts(sb, ",\"count\":");
+    if (n >= 0) sb_printf(sb, "%d", n); else sb_puts(sb, "-1");
+    sb_puts(sb, ",\"ids\":[");
+    if (n >= 0) {
+        for (int i = 0; i < n; i++) {
+            if (i) sb_puts(sb, ",");
+            sb_printf(sb, "\"0x%016llx\"", (unsigned long long)ids[i]);
+        }
+    }
+    sb_puts(sb, "],\"game\":");
+    if (!running) {
+        sb_puts(sb, "{\"running\":false,\"error\":");
+        sb_json_str(sb, terr);
+        sb_puts(sb, "}");
+    } else {
+        sb_puts(sb, "{\"running\":true,\"id\":");
+        if (id_ok) {
+            char idbuf[32];
+            snprintf(idbuf, sizeof idbuf, "0x%016llx", (unsigned long long)gid);
+            sb_json_str(sb, idbuf);
+        } else sb_json_str(sb, "");
+        sb_puts(sb, ",\"path\":"); sb_json_str(sb, self_path);
+        sb_puts(sb, ",\"idError\":"); sb_json_str(sb, id_err);
+        sb_printf(sb, ",\"onList\":%s,\"slot\":%d,\"canRemove\":%s}",
+                  on_list ? "true" : "false", slot,
+                  (on_list && n >= 0 && slot == n - 1) ? "true" : "false");
+    }
+    if (!strcmp(method, "POST")) {
+        sb_puts(sb, ",\"action\":{\"message\":");
+        sb_json_str(sb, action_msg);
+        sb_printf(sb, ",\"added\":%s,\"already\":%s,\"removed\":%s}",
+                  action_added ? "true" : "false", action_already ? "true" : "false",
+                  action_removed ? "true" : "false");
+    }
+    sb_puts(sb, "}");
+}
+
+static void handle_logs(const char *query, sb_t *sb, int *status)
+{
+    (void)query;
+    *status = 200;
+    char *tail = (char *)malloc(32768);
+    if (!tail) {
+        sb_puts(sb, "{\"ok\":false,\"error\":\"out of memory\"}");
+        return;
+    }
+    cr_log_tail(tail, 32768);
+    sb_puts(sb, "{\"ok\":true,\"log\":");
+    sb_json_str(sb, tail);
+    sb_puts(sb, "}");
+    free(tail);
+}
+
+/* ---- HTTP server ----------------------------------------------------- */
+
+static int config_port(void)
+{
+    int port = 7422;
+    FILE *f = fopen(CR_DATA_DIR "/config.ini", "r");
+    if (!f) return port;
+    char line[256];
+    while (fgets(line, sizeof line, f)) {
+        char *s = line;
+        while (*s == ' ' || *s == '\t') s++;
+        if (*s == '#' || *s == ';' || *s == '\n' || *s == '\r' || !*s) continue;
+        if (!strncasecmp(s, "port", 4)) {
+            char *eq = strchr(s, '=');
+            if (eq) {
+                int p = atoi(eq + 1);
+                if (p >= 1024 && p <= 65535) port = p;
+            }
+        }
+    }
+    fclose(f);
+    return port;
+}
+
+static void send_all(int fd, const char *p, size_t n)
+{
+    while (n) {
+        ssize_t w = send(fd, p, n, MSG_NOSIGNAL);
+        if (w <= 0) break;
+        p += w;
+        n -= (size_t)w;
+    }
+}
+
+static void send_response(int fd, int status, const char *ctype, const char *body, size_t len)
+{
+    char hdr[512];
+    const char *reason = status == 200 ? "OK" : status == 400 ? "Bad Request" :
+                         status == 404 ? "Not Found" : "Internal Server Error";
+    int n = snprintf(hdr, sizeof hdr,
+                     "HTTP/1.1 %d %s\r\nContent-Type: %s\r\nContent-Length: %zu\r\n"
+                     "Cache-Control: no-store\r\nConnection: close\r\n\r\n",
+                     status, reason, ctype, len);
+    if (n > 0) send_all(fd, hdr, (size_t)n);
+    send_all(fd, body, len);
+}
+
+static void handle_request(int fd, const char *method, const char *path, const char *query)
+{
+    sb_t sb;
+    sb_init(&sb);
+    int status = 404;
+    const char *ctype = "application/json";
+    if (!strcmp(method, "GET") && (!strcmp(path, "/") || !strcmp(path, "/index.html"))) {
+        status = 200;
+        ctype = "text/html; charset=utf-8";
+        sb_putm(&sb, (const char *)web_index_html, web_index_html_len);
+    } else if (!strcmp(method, "GET") && !strcmp(path, "/api/status")) {
+        handle_status(query, &sb, &status);
+    } else if (!strcmp(method, "GET") && !strcmp(path, "/api/patches")) {
+        handle_patches(query, &sb, &status);
+    } else if (!strcmp(method, "POST") && !strcmp(path, "/api/apply")) {
+        handle_apply(query, &sb, &status);
+    } else if (!strcmp(method, "POST") && !strcmp(path, "/api/selftest")) {
+        handle_selftest(query, &sb, &status);
+    } else if (!strcmp(method, "GET") && !strcmp(path, "/api/logs")) {
+        handle_logs(query, &sb, &status);
+    } else if (!strcmp(method, "GET") && !strcmp(path, "/api/exempt")) {
+        handle_exempt("GET", query, &sb, &status);
+    } else if (!strcmp(method, "POST") && !strcmp(path, "/api/exempt")) {
+        handle_exempt("POST", query, &sb, &status);
+    } else if (!strcmp(method, "GET") && !strcmp(path, "/api/read")) {
+        handle_read(query, &sb, &status);
+    } else if (!strcmp(method, "POST") && !strcmp(path, "/api/write")) {
+        handle_write(query, &sb, &status);
+    } else {
+        status = 404;
+        sb_puts(&sb, "{\"ok\":false,\"error\":\"not found\"}");
+    }
+    if (sb.oom) {
+        sb_free(&sb);
+        sb_init(&sb);
+        sb_puts(&sb, "{\"ok\":false,\"error\":\"out of memory\"}");
+        status = 500;
+        ctype = "application/json";
+    }
+    send_response(fd, status, ctype, sb.buf ? sb.buf : "", sb.len);
+    sb_free(&sb);
+}
+
+static void *client_thread(void *arg)
+{
+    int fd = (int)(intptr_t)arg;
+    struct timeval tv = { .tv_sec = 8, .tv_usec = 0 };
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    int one = 1;
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+
+    char req[20480];
+    size_t have = 0;
+    char *hend = NULL;
+    while (have + 1 < sizeof req) {
+        ssize_t n = recv(fd, req + have, sizeof req - 1 - have, 0);
+        if (n <= 0) break;
+        have += (size_t)n;
+        req[have] = '\0';
+        hend = strstr(req, "\r\n\r\n");
+        if (hend) break;
+    }
+    if (!hend) { close(fd); return NULL; }
+    size_t header_len = (size_t)(hend - req) + 4;
+    int content_len = 0;
+    for (char *h = strstr(req, "\r\n"); h && h < hend; ) {
+        if (!strncasecmp(h + 2, "Content-Length:", 15)) {
+            content_len = atoi(h + 17);
+            break;
+        }
+        h = strstr(h + 2, "\r\n");
+    }
+    if (content_len < 0) content_len = 0;
+    if (content_len > 8192) content_len = 8192;
+    while (have - header_len < (size_t)content_len && have + 1 < sizeof req) {
+        ssize_t n = recv(fd, req + have, sizeof req - 1 - have, 0);
+        if (n <= 0) break;
+        have += (size_t)n;
+        req[have] = '\0';
+    }
+
+    char method[16] = "", target[1024] = "";
+    if (sscanf(req, "%15s %1023s", method, target) != 2) { close(fd); return NULL; }
+    char *qmark = strchr(target, '?');
+    char *urlq = "";
+    if (qmark) { *qmark = '\0'; urlq = qmark + 1; }
+    char query[10240];
+    snprintf(query, sizeof query, "%s", urlq);
+    if (content_len > 0 && header_len < have) {
+        size_t avail = have - header_len;
+        if (avail > (size_t)content_len) avail = (size_t)content_len;
+        if (avail) {
+            size_t qlen = strlen(query);
+            if (qlen && qlen + 1 < sizeof query) query[qlen++] = '&';
+            size_t copy = avail < sizeof query - qlen - 1 ? avail : sizeof query - qlen - 1;
+            memcpy(query + qlen, req + header_len, copy);
+            query[qlen + copy] = '\0';
+        }
+    }
+    handle_request(fd, method, target, query);
+    close(fd);
+    return NULL;
+}
+
+int cr_web_serve(void)
+{
+    signal(SIGPIPE, SIG_IGN);
+    int base_port = config_port();
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        cr_log("web: socket() failed: errno %d", errno);
+        return -1;
+    }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    int port = base_port;
+    int bound = 0;
+    for (int i = 0; i < 10; i++) {
+        struct sockaddr_in a;
+        memset(&a, 0, sizeof a);
+        a.sin_family = AF_INET;
+        a.sin_addr.s_addr = htonl(INADDR_ANY);
+        a.sin_port = htons((uint16_t)(base_port + i));
+        if (bind(fd, (struct sockaddr *)&a, sizeof a) == 0) {
+            port = base_port + i;
+            bound = 1;
+            break;
+        }
+    }
+    if (!bound || listen(fd, 16) != 0) {
+        cr_log("web: cannot bind/listen on port %d: errno %d", base_port, errno);
+        close(fd);
+        return -1;
+    }
+    char ip[64] = "";
+    struct ifaddrs *ifa0 = NULL;
+    if (getifaddrs(&ifa0) == 0) {
+        for (struct ifaddrs *ifa = ifa0; ifa; ifa = ifa->ifa_next) {
+            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+            if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
+            struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+            if (sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) continue;
+            inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof ip);
+            break;
+        }
+        freeifaddrs(ifa0);
+    }
+    if (ip[0]) cr_log("CheatRunner-ng %s listening on http://%s:%d", CR_VERSION, ip, port);
+    else cr_log("CheatRunner-ng %s listening on port %d", CR_VERSION, port);
+
+    for (;;) {
+        int c = accept(fd, NULL, NULL);
+        if (c < 0) {
+            if (errno == EINTR) continue;
+            cr_log("web: accept failed: errno %d", errno);
+            usleep(100000);
+            continue;
+        }
+        pthread_t tid;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&tid, &attr, client_thread, (void *)(intptr_t)c) != 0) {
+            close(c);
+        }
+        pthread_attr_destroy(&attr);
+    }
+    close(fd);
+    return 0;
+}
