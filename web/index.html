@@ -64,6 +64,7 @@ summary{cursor:pointer;color:var(--dim)}
         <button onclick="refresh(true)">Aggiorna</button>
         <button onclick="selftest()">GPU Selftest</button>
         <label class="small"><input type="checkbox" id="allowCode" checked>Consenti scrittura su pagine execute-only (XO)</label>
+        <label class="small"><input type="checkbox" id="verboseGpu">Log GPU dettagliato</label>
         <select id="backend" title="Backend memoria">
           <option value="auto">Backend: Auto (GPU → DMAP)</option>
           <option value="gpu">Backend: GPU DMA</option>
@@ -218,8 +219,9 @@ async function applyPatch(i, dry){
   msg((dry ? "Dry-run" : "Applicazione") + " di \"" + (p.name || p.title) + "\"...", true);
   try {
     const allow = $("allowCode").checked ? 1 : 0;
+    const verbose = $("verboseGpu").checked ? 1 : 0;
     const backend = encodeURIComponent($("backend").value || "auto");
-    const q = "file=" + encodeURIComponent(p.file) + "&meta=" + p.index + "&dry_run=" + (dry ? 1 : 0) + "&allow_code=" + allow + "&backend=" + backend;
+    const q = "file=" + encodeURIComponent(p.file) + "&meta=" + p.index + "&dry_run=" + (dry ? 1 : 0) + "&allow_code=" + allow + "&backend=" + backend + "&verbose=" + verbose;
     const d = await api("/api/apply?" + q, { method: "POST" });
     msg(d.message || (d.ok ? "OK" : "Errore"), d.ok);
     if (d.log) { $("log").textContent = d.log; const el = $("log"); el.scrollTop = el.scrollHeight; }

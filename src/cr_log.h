@@ -9,6 +9,7 @@
 
 void cr_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void cr_log_tail(char *out, size_t cap);
+void cr_log_rotate(void);
 void cr_mkdirs(const char *path);
 
 #endif

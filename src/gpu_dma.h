@@ -34,6 +34,7 @@ void gpu_dma_close(gpu_dma_t *g);
 /* Unmap the alias mappings accumulated by transfers, keeping the GPU
    session open. Safe only between completed operations. */
 void gpu_dma_reset(gpu_dma_t *g);
+void gpu_dma_set_verbose(gpu_dma_t *g, int on);
 
 int gpu_dma_read_va(gpu_dma_t *g, pid_t pid, uint64_t va, void *buf, size_t len);
 int gpu_dma_write_va(gpu_dma_t *g, pid_t pid, uint64_t va, const void *buf, size_t len);

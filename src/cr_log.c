@@ -1,6 +1,7 @@
 #include "cr_log.h"
 
 #include <stdarg.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -12,6 +13,7 @@
 
 static char g_tail[TAIL_CAP];
 static size_t g_tail_len;
+static pthread_mutex_t g_log_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 void cr_mkdirs(const char *path)
 {
@@ -24,6 +26,17 @@ void cr_mkdirs(const char *path)
             *p = '/';
         }
     mkdir(b, 0755);
+}
+
+void cr_log_rotate(void)
+{
+    struct stat st;
+    if (stat(CR_LOG_PATH, &st) == 0 && st.st_size > 2 * 1024 * 1024) {
+        char old[256];
+        snprintf(old, sizeof old, "%s.1", CR_LOG_PATH);
+        unlink(old);
+        rename(CR_LOG_PATH, old);
+    }
 }
 
 static void tail_append(const char *s)
@@ -66,6 +79,7 @@ void cr_log(const char *fmt, ...)
     if (ln <= 0) return;
     if ((size_t)ln >= sizeof line) ln = sizeof line - 1;
 
+    pthread_mutex_lock(&g_log_mtx);
     tail_append(line);
     fputs(line, stdout);
     fflush(stdout);
@@ -77,11 +91,13 @@ void cr_log(const char *fmt, ...)
         fwrite(line, 1, (size_t)ln, f);
         fclose(f);
     }
+    pthread_mutex_unlock(&g_log_mtx);
 }
 
 void cr_log_tail(char *out, size_t cap)
 {
     if (!out || !cap) return;
+    pthread_mutex_lock(&g_log_mtx);
     if (g_tail_len < cap) {
         memcpy(out, g_tail, g_tail_len);
         out[g_tail_len] = '\0';
@@ -89,4 +105,5 @@ void cr_log_tail(char *out, size_t cap)
         memcpy(out, g_tail + g_tail_len - (cap - 1), cap - 1);
         out[cap - 1] = '\0';
     }
+    pthread_mutex_unlock(&g_log_mtx);
 }

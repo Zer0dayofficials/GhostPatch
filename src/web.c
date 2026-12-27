@@ -440,8 +440,14 @@ static void handle_patches(const char *query, sb_t *sb, int *status)
     free(files);
 }
 
+static void engine_log(void *ctx, const char *line)
+{
+    (void)ctx;
+    cr_log("patch: %s", line);
+}
+
 static int apply_one(const char *file, int meta_index, int dry_run, int allow_code,
-                     int req_backend, gp_result_t *res, char *msg, size_t msg_cap,
+                     int req_backend, int verbose, gp_result_t *res, char *msg, size_t msg_cap,
                      const char **used_backend)
 {
     if (used_backend) *used_backend = "?";
@@ -530,8 +536,9 @@ static int apply_one(const char *file, int meta_index, int dry_run, int allow_co
         gp_mem_ops_t ops = { &mc, mread, mwrite, mxo };
         gp_plan_t plan;
         char perr[256] = "";
+        if (use_gpu) gpu_dma_set_verbose(g_gpu, verbose);
         if (gp_plan_build(&ops, t.base, t.size, &meta, lines, nlines, allow_code,
-                          NULL, NULL, &plan, perr, sizeof perr) != 0) {
+                          engine_log, NULL, &plan, perr, sizeof perr) != 0) {
             cr_log("plan failed: %s", perr);
             snprintf(msg, msg_cap, "plan failed: %s", perr);
         } else if (use_dmap && plan.xo_writes) {
@@ -542,7 +549,7 @@ static int apply_one(const char *file, int meta_index, int dry_run, int allow_co
         } else {
             if (used_backend) *used_backend = use_dmap ? "dmap" : "gpu";
             char aerr[256] = "";
-            if (gp_plan_apply(&ops, &plan, dry_run, NULL, NULL, res, aerr, sizeof aerr) == 0) {
+            if (gp_plan_apply(&ops, &plan, dry_run, engine_log, NULL, res, aerr, sizeof aerr) == 0) {
                 rc = 0;
                 cr_log("%s [%s]: %d writes, %d bytes, %d XO",
                        dry_run ? "dry-run OK" : "apply OK", use_dmap ? "dmap" : "gpu",
@@ -556,7 +563,10 @@ static int apply_one(const char *file, int meta_index, int dry_run, int allow_co
             }
             gp_plan_free(&plan);
         }
-        if (use_gpu) gpu_finish_locked();
+        if (use_gpu) {
+            gpu_dma_set_verbose(g_gpu, 0);
+            gpu_finish_locked();
+        }
     }
     pthread_mutex_unlock(&g_gpu_mtx);
     free(lines);
@@ -579,6 +589,7 @@ static void handle_apply(const char *query, sb_t *sb, int *status)
     }
     int dry_run = parse_int_param(query, "dry_run", 0) != 0;
     int allow_code = parse_int_param(query, "allow_code", 0) != 0;
+    int verbose = parse_int_param(query, "verbose", 0) != 0;
     char bname[16] = "";
     param_get(query, "backend", bname, sizeof bname);
     int backend = backend_from_name(bname);
@@ -586,11 +597,13 @@ static void handle_apply(const char *query, sb_t *sb, int *status)
         sb_puts(sb, "{\"ok\":false,\"error\":\"backend must be auto, gpu or dmap\"}");
         return;
     }
+    cr_log("web: apply request file=%s meta=%d dry_run=%d allow_code=%d backend=%s verbose=%d",
+           file, meta, dry_run, allow_code, bname[0] ? bname : "auto", verbose);
     gp_result_t res;
     memset(&res, 0, sizeof res);
     char msg[512] = "";
     const char *used = "?";
-    int rc = apply_one(file, meta, dry_run, allow_code, backend, &res, msg, sizeof msg, &used);
+    int rc = apply_one(file, meta, dry_run, allow_code, backend, verbose, &res, msg, sizeof msg, &used);
     sb_puts(sb, "{\"ok\":");
     sb_puts(sb, rc == 0 ? "true" : "false");
     sb_puts(sb, ",\"message\":"); sb_json_str(sb, msg);
@@ -607,14 +620,38 @@ static void handle_apply(const char *query, sb_t *sb, int *status)
     sb_puts(sb, "}");
 }
 
+static void log_diff(const char *what, const uint8_t *want, const uint8_t *got, size_t len)
+{
+    size_t i = 0;
+    while (i < len && want[i] == got[i]) i++;
+    char wh[3 * 16 + 1], gh[3 * 16 + 1];
+    size_t n = len < 16 ? len : 16, p = 0, q = 0;
+    for (size_t k = 0; k < n; k++) {
+        p += (size_t)snprintf(wh + p, sizeof wh - p, "%02x", want[k]);
+        q += (size_t)snprintf(gh + q, sizeof gh - q, "%02x", got[k]);
+    }
+    cr_log("%s: first diff at +0x%zx (want 0x%02x got 0x%02x) want16=%s got16=%s",
+           what, i, i < len ? want[i] : 0, i < len ? got[i] : 0, wh, gh);
+}
+
 static void handle_selftest(const char *query, sb_t *sb, int *status)
 {
     (void)query;
     *status = 200;
+    cr_target_t t;
+    char terr[160] = "";
+    int game_running = cr_target_resolve(&t, terr, sizeof terr) == 0;
+    if (game_running)
+        cr_log("selftest: start (game pid=%d title=%s ver=%s base=0x%llx)",
+               (int)t.pid, t.title, t.version[0] ? t.version : "?",
+               (unsigned long long)t.base);
+    else
+        cr_log("selftest: start (no game running: %s)", terr);
     const size_t len = 0x4000;
     uint8_t *buf = (uint8_t *)mmap(NULL, 0x10000, PROT_READ | PROT_WRITE,
                                    MAP_PRIVATE | MAP_ANON, -1, 0);
     if (buf == MAP_FAILED) {
+        cr_log("selftest: mmap failed errno %d", errno);
         sb_puts(sb, "{\"ok\":false,\"message\":\"mmap failed\"}");
         return;
     }
@@ -623,37 +660,81 @@ static void handle_selftest(const char *query, sb_t *sb, int *status)
     int fails = 0;
     char msg[256] = "";
     pthread_mutex_lock(&g_gpu_mtx);
-    if (gpu_ready_locked() != 0 || !got || !w) {
+    if (gpu_ready_locked() != 0) {
         snprintf(msg, sizeof msg, "GPU DMA unavailable%s", g_gpu_fatal ? " (fatal)" : "");
+        cr_log("selftest: %s", msg);
         fails = 1;
+    } else if (!got || !w) {
+        snprintf(msg, sizeof msg, "out of memory");
+        cr_log("selftest: %s", msg);
+        fails = 1;
+        gpu_finish_locked();
     } else {
+        gpu_dma_set_verbose(g_gpu, 1);
+        cr_log("selftest: GPU verbose on, buffer va=0x%llx len=0x%zx",
+               (unsigned long long)(uintptr_t)buf, len);
         for (size_t i = 0; i < len; i++) buf[i] = (uint8_t)(i * 37u + 11u);
         for (int round = 0; round < 3 && !fails; round++) {
             size_t off = (size_t)(round * 0x2000);
+            uint64_t va = (uint64_t)(uintptr_t)(buf + off);
             clflush_range(buf + off, len);
-            if (gpu_dma_read_va(g_gpu, getpid(), (uint64_t)(uintptr_t)(buf + off), got, len) != 0 ||
-                memcmp(got, buf + off, len) != 0) {
-                snprintf(msg, sizeof msg, "round %d: GPU read mismatch", round);
+            cr_log("selftest: round %d GPU read start va=0x%llx len=0x%zx", round,
+                   (unsigned long long)va, len);
+            int rr = gpu_dma_read_va(g_gpu, getpid(), va, got, len);
+            if (rr != 0) {
+                snprintf(msg, sizeof msg, "round %d: GPU read returned error %d", round, rr);
+                cr_log("selftest: %s", msg);
                 fails = 1;
                 break;
             }
+            if (memcmp(got, buf + off, len) != 0) {
+                snprintf(msg, sizeof msg, "round %d: GPU read mismatch", round);
+                cr_log("selftest: %s", msg);
+                log_diff("selftest read", buf + off, got, len);
+                fails = 1;
+                break;
+            }
+            cr_log("selftest: round %d GPU read OK", round);
             for (size_t i = 0; i < len; i++) w[i] = (uint8_t)(buf[off + i] ^ 0xA5u ^ (uint8_t)round);
-            if (gpu_dma_write_va(g_gpu, getpid(), (uint64_t)(uintptr_t)(buf + off), w, len) != 0 ||
-                gpu_dma_read_va(g_gpu, getpid(), (uint64_t)(uintptr_t)(buf + off), got, len) != 0 ||
-                memcmp(got, w, len) != 0) {
+            cr_log("selftest: round %d GPU write start va=0x%llx", round,
+                   (unsigned long long)va);
+            rr = gpu_dma_write_va(g_gpu, getpid(), va, w, len);
+            if (rr != 0) {
+                snprintf(msg, sizeof msg, "round %d: GPU write returned error %d", round, rr);
+                cr_log("selftest: %s", msg);
+                fails = 1;
+                break;
+            }
+            memset(got, 0, len);
+            rr = gpu_dma_read_va(g_gpu, getpid(), va, got, len);
+            if (rr != 0) {
+                snprintf(msg, sizeof msg, "round %d: GPU readback returned error %d", round, rr);
+                cr_log("selftest: %s", msg);
+                fails = 1;
+                break;
+            }
+            if (memcmp(got, w, len) != 0) {
                 snprintf(msg, sizeof msg, "round %d: GPU write/readback mismatch", round);
+                cr_log("selftest: %s", msg);
+                log_diff("selftest readback", w, got, len);
                 fails = 1;
                 break;
             }
             clflush_range(buf + off, len);
             if (memcmp(buf + off, w, len) != 0) {
                 snprintf(msg, sizeof msg, "round %d: CPU view differs after GPU write", round);
+                cr_log("selftest: %s", msg);
+                log_diff("selftest cpu view", w, buf + off, len);
                 fails = 1;
                 break;
             }
+            cr_log("selftest: round %d write/readback/CPU view OK", round);
         }
-        if (!fails) snprintf(msg, sizeof msg, "GPU DMA read/write through alias PTE works");
-        cr_log("selftest: %s", msg);
+        gpu_dma_set_verbose(g_gpu, 0);
+        if (!fails) {
+            snprintf(msg, sizeof msg, "GPU DMA read/write through alias PTE works");
+            cr_log("selftest: all 3 rounds OK");
+        }
         gpu_finish_locked();
     }
     pthread_mutex_unlock(&g_gpu_mtx);
@@ -682,6 +763,7 @@ static void handle_read(const char *query, sb_t *sb, int *status)
         sb_puts(sb, "{\"ok\":false,\"error\":"); sb_json_str(sb, err); sb_puts(sb, "}");
         return;
     }
+    cr_log("web: read request va=0x%llx len=%d", (unsigned long long)va, len);
     uint8_t *b = (uint8_t *)malloc((size_t)len);
     int rc = -1;
     pthread_mutex_lock(&g_gpu_mtx);
@@ -732,6 +814,8 @@ static void handle_write(const char *query, sb_t *sb, int *status)
         sb_puts(sb, "{\"ok\":false,\"error\":"); sb_json_str(sb, err); sb_puts(sb, "}");
         return;
     }
+    cr_log("web: write request va=0x%llx len=%d allow_code=%d", (unsigned long long)va, n,
+           allow_code);
     char bname[16] = "";
     param_get(query, "backend", bname, sizeof bname);
     int backend = backend_from_name(bname);
@@ -813,41 +897,55 @@ static void handle_exempt(const char *method, const char *query, sb_t *sb, int *
     int action_added = 0, action_already = 0, action_removed = 0;
     if (!strcmp(method, "POST")) {
         char action[16] = "";
-        if (!param_get(query, "action", action, sizeof action) || !action[0])
-            snprintf(action_msg, sizeof action_msg, "missing action (add or remove)"), action_ok = 0;
-        else if (!running)
-            snprintf(action_msg, sizeof action_msg, "no running game"), action_ok = 0;
-        else if (!id_ok)
-            snprintf(action_msg, sizeof action_msg, "%s", id_err[0] ? id_err : "cannot read game SELF id"), action_ok = 0;
-        else {
-            char xerr[192] = "";
-            if (!strcasecmp(action, "add")) {
-                int rc = cr_xolist_add(gid, &action_slot, xerr, sizeof xerr);
-                if (rc == 0) {
-                    action_added = 1;
-                    snprintf(action_msg, sizeof action_msg,
-                             "id added at slot %d: close and relaunch the game for the exemption to apply", action_slot);
-                    cr_log("exempt add %016llx slot %d (count now %d)", (unsigned long long)gid, action_slot,
-                           cr_xolist_count());
-                } else if (rc == 1) {
-                    action_already = 1;
-                    snprintf(action_msg, sizeof action_msg, "id already in the list at slot %d", action_slot);
-                } else {
-                    action_ok = 0;
-                    snprintf(action_msg, sizeof action_msg, "%s", xerr[0] ? xerr : "add failed");
-                }
-            } else if (!strcasecmp(action, "remove")) {
-                if (cr_xolist_remove_last(gid, xerr, sizeof xerr) == 0) {
-                    action_removed = 1;
-                    snprintf(action_msg, sizeof action_msg, "id removed from the end of the list");
-                    cr_log("exempt remove %016llx (count now %d)", (unsigned long long)gid, cr_xolist_count());
-                } else {
-                    action_ok = 0;
-                    snprintf(action_msg, sizeof action_msg, "%s", xerr[0] ? xerr : "remove failed");
-                }
-            } else {
+        if (!param_get(query, "action", action, sizeof action) || !action[0]) {
+            action_ok = 0;
+            snprintf(action_msg, sizeof action_msg, "missing action (add or remove)");
+        } else {
+            cr_log("web: exempt request action=%s", action);
+            if (!running) {
                 action_ok = 0;
-                snprintf(action_msg, sizeof action_msg, "unknown action; use add or remove");
+                snprintf(action_msg, sizeof action_msg, "no running game");
+            } else if (!id_ok) {
+                action_ok = 0;
+                snprintf(action_msg, sizeof action_msg, "%s",
+                         id_err[0] ? id_err : "cannot read game SELF id");
+            } else {
+                char xerr[192] = "";
+                if (!strcasecmp(action, "add")) {
+                    int rc = cr_xolist_add(gid, &action_slot, xerr, sizeof xerr);
+                    if (rc == 0) {
+                        action_added = 1;
+                        snprintf(action_msg, sizeof action_msg,
+                                 "id added at slot %d: close and relaunch the game for the exemption to apply",
+                                 action_slot);
+                        cr_log("exempt add %016llx slot %d (count now %d)",
+                               (unsigned long long)gid, action_slot, cr_xolist_count());
+                    } else if (rc == 1) {
+                        action_already = 1;
+                        snprintf(action_msg, sizeof action_msg,
+                                 "id already in the list at slot %d", action_slot);
+                    } else {
+                        action_ok = 0;
+                        snprintf(action_msg, sizeof action_msg, "%s",
+                                 xerr[0] ? xerr : "add failed");
+                    }
+                } else if (!strcasecmp(action, "remove")) {
+                    if (cr_xolist_remove_last(gid, xerr, sizeof xerr) == 0) {
+                        action_removed = 1;
+                        snprintf(action_msg, sizeof action_msg,
+                                 "id removed from the end of the list");
+                        cr_log("exempt remove %016llx (count now %d)",
+                               (unsigned long long)gid, cr_xolist_count());
+                    } else {
+                        action_ok = 0;
+                        snprintf(action_msg, sizeof action_msg, "%s",
+                                 xerr[0] ? xerr : "remove failed");
+                    }
+                } else {
+                    action_ok = 0;
+                    snprintf(action_msg, sizeof action_msg,
+                             "unknown action; use add or remove");
+                }
             }
         }
     }
@@ -1069,19 +1167,18 @@ static void *client_thread(void *arg)
     return NULL;
 }
 
-int cr_web_serve(void)
+#define ERRNO_NET_INACTIVE 163
+
+static int open_listener(int base_port, int *port_out, char *err, size_t err_cap)
 {
-    signal(SIGPIPE, SIG_IGN);
-    int base_port = config_port();
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
-        cr_log("web: socket() failed: errno %d", errno);
+        snprintf(err, err_cap, "socket() failed: errno %d", errno);
         return -1;
     }
     int one = 1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    int port = base_port;
-    int bound = 0;
+    int last_errno = 0;
     for (int i = 0; i < 10; i++) {
         struct sockaddr_in a;
         memset(&a, 0, sizeof a);
@@ -1089,49 +1186,102 @@ int cr_web_serve(void)
         a.sin_addr.s_addr = htonl(INADDR_ANY);
         a.sin_port = htons((uint16_t)(base_port + i));
         if (bind(fd, (struct sockaddr *)&a, sizeof a) == 0) {
-            port = base_port + i;
-            bound = 1;
-            break;
+            if (listen(fd, 16) != 0) {
+                last_errno = errno;
+                snprintf(err, err_cap, "listen() on port %d failed: errno %d", base_port + i,
+                         last_errno);
+                close(fd);
+                return -1;
+            }
+            *port_out = base_port + i;
+            return fd;
         }
+        last_errno = errno;
     }
-    if (!bound || listen(fd, 16) != 0) {
-        cr_log("web: cannot bind/listen on port %d: errno %d", base_port, errno);
-        close(fd);
-        return -1;
-    }
-    char ip[64] = "";
-    struct ifaddrs *ifa0 = NULL;
-    if (getifaddrs(&ifa0) == 0) {
-        for (struct ifaddrs *ifa = ifa0; ifa; ifa = ifa->ifa_next) {
-            if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
-            if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
-            struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
-            if (sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) continue;
-            inet_ntop(AF_INET, &sin->sin_addr, ip, sizeof ip);
-            break;
-        }
-        freeifaddrs(ifa0);
-    }
-    if (ip[0]) cr_log("CheatRunner-ng %s listening on http://%s:%d", CR_VERSION, ip, port);
-    else cr_log("CheatRunner-ng %s listening on port %d", CR_VERSION, port);
+    snprintf(err, err_cap, "bind() ports %d-%d failed: errno %d", base_port, base_port + 9,
+             last_errno);
+    close(fd);
+    return -1;
+}
 
+static void local_ip(char *ip, size_t cap)
+{
+    ip[0] = '\0';
+    struct ifaddrs *ifa0 = NULL;
+    if (getifaddrs(&ifa0) != 0) return;
+    for (struct ifaddrs *ifa = ifa0; ifa; ifa = ifa->ifa_next) {
+        if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) continue;
+        if (!(ifa->ifa_flags & IFF_UP) || (ifa->ifa_flags & IFF_LOOPBACK)) continue;
+        struct sockaddr_in *sin = (struct sockaddr_in *)ifa->ifa_addr;
+        if (sin->sin_addr.s_addr == htonl(INADDR_LOOPBACK)) continue;
+        inet_ntop(AF_INET, &sin->sin_addr, ip, (socklen_t)cap);
+        break;
+    }
+    freeifaddrs(ifa0);
+}
+
+int cr_web_serve(void)
+{
+    signal(SIGPIPE, SIG_IGN);
+    int base_port = config_port();
+    int bind_failures = 0;
+    int network_down = 0;
     for (;;) {
-        int c = accept(fd, NULL, NULL);
-        if (c < 0) {
-            if (errno == EINTR) continue;
-            cr_log("web: accept failed: errno %d", errno);
-            usleep(100000);
+        int port = base_port;
+        char lerr[160] = "";
+        int fd = open_listener(base_port, &port, lerr, sizeof lerr);
+        if (fd < 0) {
+            bind_failures++;
+            if (bind_failures == 1 || bind_failures % 10 == 0)
+                cr_log("web: %s (retry %d)", lerr, bind_failures);
+            sleep(3);
             continue;
         }
-        pthread_t tid;
-        pthread_attr_t attr;
-        pthread_attr_init(&attr);
-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-        if (pthread_create(&tid, &attr, client_thread, (void *)(intptr_t)c) != 0) {
-            close(c);
+        bind_failures = 0;
+        char ip[64];
+        local_ip(ip, sizeof ip);
+        if (!network_down) {
+            if (ip[0]) cr_log("CheatRunner-ng %s listening on http://%s:%d", CR_VERSION, ip, port);
+            else cr_log("CheatRunner-ng %s listening on port %d", CR_VERSION, port);
         }
-        pthread_attr_destroy(&attr);
+        for (;;) {
+            int c = accept(fd, NULL, NULL);
+            if (c < 0) {
+                int e = errno;
+                if (e == EINTR) continue;
+                if (e == ECONNABORTED || e == EAGAIN || e == EWOULDBLOCK ||
+                    e == EMFILE || e == ENFILE || e == ENOMEM) {
+                    if (e == EMFILE || e == ENFILE || e == ENOMEM) usleep(100000);
+                    continue;
+                }
+                if (e == ERRNO_NET_INACTIVE) {
+                    if (!network_down)
+                        cr_log("web: network inactive (errno 163) - listener closed, waiting for network");
+                    network_down = 1;
+                } else {
+                    cr_log("web: accept failed: errno %d (%s) - listener closed, reopening in 3s",
+                           e, strerror(e));
+                }
+                close(fd);
+                fd = -1;
+                sleep(3);
+                break;
+            }
+            if (network_down) {
+                network_down = 0;
+                local_ip(ip, sizeof ip);
+                if (ip[0]) cr_log("web: network is back - listening on http://%s:%d", ip, port);
+                else cr_log("web: network is back - listening on port %d", port);
+            }
+            pthread_t tid;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&tid, &attr, client_thread, (void *)(intptr_t)c) != 0) {
+                close(c);
+            }
+            pthread_attr_destroy(&attr);
+        }
     }
-    close(fd);
     return 0;
 }

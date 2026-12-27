@@ -24,8 +24,10 @@ Unlike classic loaders that read/write `.text` through `mdbg` or DMAP, on 14.42 
 - Memory backends: **Auto** (GPU DMA, falls back to DMAP if the GPU cannot be opened), **GPU DMA**, **DMAP** (CPU/direct map; refuses XO pages and works only on non-XO data or exempt-launched games).
 - **XO exemption list** panel/API: reads the kernel exemption list (`0x20A4690`), shows the running game's SELF program id and whether it is listed, and lets you add/remove it. Add it while the game is open, then close and relaunch the game to have its code loaded non-XO; after that the DMAP backend can also scan/write `.text`.
 - Refuses to write to execute-only pages until **Allow writing to execute-only (XO) pages** is checked (to avoid accidental tests).
-- **GPU Selftest** and read/write diagnostics on arbitrary VAs.
-- Log files in `/data/CheatRunner-ng/cheatrunner.log` and in the dashboard.
+- **GPU Selftest** with detailed diagnostics: verifies GPU visibility of the transfer/command buffers, logs VMID/root, alias leaf shift, old/new PTE values, physical address, ioctl results/retries, marker latency, and the first differing byte if a copy mismatches.
+- **Game monitor** in the log: records when a game process appears/disappears, with PID, TitleID, version, executable, base and size.
+- **Network recovery**: if the network becomes inactive under the listener (errno 163, e.g. rest mode/network restart), the server closes the dead socket, waits, and rebinds on the same port without spamming the log.
+- Log files in `/data/CheatRunner-ng/cheatrunner.log` (rotated to `.1` above 2 MB) and in the dashboard.
 
 ### Supported XML format
 

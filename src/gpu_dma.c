@@ -44,6 +44,8 @@ with this program; if not, see <http://www.gnu.org/licenses/>. */
 #define XFER_MARK_OFF   0xF000u
 #define CMD_SIZE        0x10000u
 #define CMD_IB_OFF      0x1000u
+#define ALIAS_MAP_LEN   0x200000u
+#define ALIAS_MAP_ALIGN_LOG2 21
 #define ALIAS_MAX       4096
 
 extern unsigned long KERNEL_ADDRESS_DMAP_BASE;
@@ -67,6 +69,7 @@ struct gpu_alias {
     uint64_t map_base;
     size_t   map_len;
     size_t   leaf_size;
+    size_t   stride;      /* 8 PTE entries = one 64-byte cache line */
     size_t   next_off;
 };
 
@@ -77,6 +80,7 @@ struct gpu_dma {
     uint8_t *xfer;
     uint8_t *cmd;
     void    *fallback_map;
+    int      verbose;
     int64_t  fallback_phys;
     uint64_t root;
     int      vmid;
@@ -85,6 +89,22 @@ struct gpu_dma {
     struct gpu_alias aliases[ALIAS_MAX];
     int      alias_count;
 };
+
+static void glog(gpu_dma_t *g, const char *fmt, ...)
+{
+    if (!g || !g->verbose) return;
+    char b[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    cr_log("%s", b);
+}
+
+void gpu_dma_set_verbose(gpu_dma_t *g, int on)
+{
+    if (g) g->verbose = on;
+}
 
 static void flush_range(const void *p, size_t n)
 {
@@ -167,6 +187,37 @@ static int read_own_gpu(gpu_dma_t *g)
     return 0;
 }
 
+static int check_gpu_mapping(gpu_dma_t *g, uint64_t va, const char *name)
+{
+    unsigned long pa = 0, plen = 0;
+    if (kernel_proc_getpaddr(getpid(), (unsigned long)va, &pa, &plen)) {
+        cr_log("GPU mapping check %s 0x%llx: CPU paddr walk failed", name,
+               (unsigned long long)va);
+        return -1;
+    }
+    struct gpu_leaf leaf;
+    int wr = gpu_walk_leaf(g, va, &leaf);
+    if (wr != 0) {
+        cr_log("GPU mapping check %s 0x%llx: walk failed (%d)", name,
+               (unsigned long long)va, wr);
+        return -1;
+    }
+    uint64_t in = ((uint64_t)1 << leaf.shift) - 1;
+    uint64_t gphys = (leaf.old_leaf & leaf_pa_mask(leaf.shift)) | (va & in);
+    uint64_t cphys = (uint64_t)pa;
+    if ((gphys & ~in) != (cphys & ~in)) {
+        cr_log("GPU mapping check %s 0x%llx: MISMATCH CPU phys 0x%llx GPU phys 0x%llx "
+               "shift %d leaf 0x%016llx", name, (unsigned long long)va,
+               (unsigned long long)cphys, (unsigned long long)gphys, leaf.shift,
+               (unsigned long long)leaf.old_leaf);
+        return -1;
+    }
+    glog(g, "GPU mapping check %s 0x%llx: OK phys 0x%llx shift %d leaf 0x%016llx",
+         name, (unsigned long long)va, (unsigned long long)cphys, leaf.shift,
+         (unsigned long long)leaf.old_leaf);
+    return 0;
+}
+
 static void *map_shm(gpu_dma_t *g, int fd, size_t len, off_t off, int align_log2)
 {
     (void)g;
@@ -188,10 +239,11 @@ gpu_dma_t *gpu_dma_open(void)
 
     g->gc_fd = open("/dev/gc", O_RDWR);
     if (g->gc_fd < 0) {
-        cr_log("GPU open /dev/gc failed: errno %d", errno);
+        cr_log("GPU open /dev/gc failed: errno %d (%s)", errno, strerror(errno));
         free(g);
         return NULL;
     }
+    cr_log("GPU open: /dev/gc fd %d", g->gc_fd);
 
     g->buf_fd = shm_open(SHM_ANON, O_RDWR | O_CREAT, 0777);
     if (g->buf_fd < 0 || ftruncate(g->buf_fd, 2 * 0x10000) != 0) {
@@ -201,9 +253,11 @@ gpu_dma_t *gpu_dma_open(void)
     g->xfer = (uint8_t *)map_shm(g, g->buf_fd, XFER_SIZE, 0, 16);
     g->cmd = (uint8_t *)map_shm(g, g->buf_fd, CMD_SIZE, 0x10000, 16);
     if (!g->xfer || !g->cmd) goto fail;
+    cr_log("GPU buffers: xfer 0x%llx, cmd 0x%llx", (unsigned long long)(uintptr_t)g->xfer,
+           (unsigned long long)(uintptr_t)g->cmd);
 
     g->alias_fd = shm_open(SHM_ANON, O_RDWR | O_CREAT, 0777);
-    if (g->alias_fd < 0 || ftruncate(g->alias_fd, 0x200000) != 0) {
+    if (g->alias_fd < 0 || ftruncate(g->alias_fd, ALIAS_MAP_LEN) != 0) {
         cr_log("GPU shm_open(alias) failed: errno %d", errno);
         goto fail;
     }
@@ -220,6 +274,8 @@ gpu_dma_t *gpu_dma_open(void)
             memset(map, 0, 0x10000);
             g->fallback_map = map;
             g->fallback_phys = phys;
+            cr_log("GPU fallback direct memory: va 0x%llx phys 0x%llx",
+                   (unsigned long long)(uintptr_t)map, (unsigned long long)phys);
         }
         if (read_own_gpu(g) != 0) {
             cr_log("GPU address space not found (no VMID/record)");
@@ -228,6 +284,8 @@ gpu_dma_t *gpu_dma_open(void)
     }
     cr_log("GPU ready: vmid %d, root 0x%llx", g->vmid,
               (unsigned long long)g->root);
+    check_gpu_mapping(g, (uint64_t)(uintptr_t)g->xfer, "xfer");
+    check_gpu_mapping(g, (uint64_t)(uintptr_t)g->cmd, "cmd");
     return g;
 
 fail:
@@ -287,46 +345,51 @@ static int alias_new(gpu_dma_t *g)
     }
     struct gpu_leaf leaf;
     memset(&leaf, 0, sizeof leaf);
-    void *p = NULL;
-    size_t len = 0;
-    int align = 0;
-    for (int attempt = 0; attempt < 2; attempt++) {
-        len = attempt ? 0x200000 : 0x10000;
-        align = attempt ? 21 : 16;
-        p = map_shm(g, g->alias_fd, len, 0, align);
-        if (!p) continue;
-        int wr = gpu_walk_leaf(g, (uint64_t)p, &leaf);
-        if (wr == 0 && leaf.leaf_base == (uint64_t)p && ((size_t)1 << leaf.shift) <= len)
-            break;
-        munmap(p, len);
-        p = NULL;
-    }
-    if (!p) {
-        cr_log("GPU alias mapping has no usable leaf");
+    void *p = map_shm(g, g->alias_fd, ALIAS_MAP_LEN, 0, ALIAS_MAP_ALIGN_LOG2);
+    if (!p) return -1;
+    int wr = gpu_walk_leaf(g, (uint64_t)(uintptr_t)p, &leaf);
+    if (wr != 0 || leaf.leaf_base != (uint64_t)(uintptr_t)p) {
+        cr_log("GPU alias mapping 0x%llx: leaf walk failed (%d base 0x%llx)",
+               (unsigned long long)(uintptr_t)p, wr, (unsigned long long)leaf.leaf_base);
+        munmap(p, ALIAS_MAP_LEN);
         return -1;
     }
-    g->aliases[g->alias_count].map_base = (uint64_t)p;
-    g->aliases[g->alias_count].map_len = len;
-    g->aliases[g->alias_count].leaf_size = (size_t)1 << leaf.shift;
-    g->aliases[g->alias_count].next_off = 0;
-    g->alias_count++;
+    size_t leaf_size = (size_t)1 << leaf.shift;
+    size_t stride = leaf_size * 8;     /* one leaf per 64-byte PTE cache line */
+    if (leaf.shift > 16 || stride > ALIAS_MAP_LEN) {
+        cr_log("GPU alias leaf shift %d too large for cache-line pool", leaf.shift);
+        munmap(p, ALIAS_MAP_LEN);
+        return -1;
+    }
+    struct gpu_alias *a = &g->aliases[g->alias_count++];
+    a->map_base = (uint64_t)(uintptr_t)p;
+    a->map_len = ALIAS_MAP_LEN;
+    a->leaf_size = leaf_size;
+    a->stride = stride;
+    a->next_off = 0;
+    glog(g, "alias pool 0x%llx: leaf shift %d (size 0x%zx), stride 0x%zx, slots %zu",
+         (unsigned long long)a->map_base, leaf.shift, leaf_size, stride,
+         ALIAS_MAP_LEN / stride);
     return 0;
 }
 
-/* Take the next never-used GPU leaf from the alias mappings. */
+/* Take the next never-used GPU leaf, one per 64-byte PTE cache line, so the
+   GPU's page-table cache cannot hold a stale entry for a leaf we rewrite. */
 static int alias_next_leaf(gpu_dma_t *g, struct gpu_leaf *leaf, uint64_t *va)
 {
     for (;;) {
         if (g->alias_count > 0) {
             struct gpu_alias *a = &g->aliases[g->alias_count - 1];
-            if (a->next_off + a->leaf_size <= a->map_len) {
+            if (a->next_off < a->map_len) {
                 uint64_t v = a->map_base + a->next_off;
-                if (gpu_walk_leaf(g, v, leaf) == 0 && leaf->leaf_base == v) {
-                    a->next_off += a->leaf_size;
+                if (gpu_walk_leaf(g, v, leaf) == 0 && leaf->leaf_base == v &&
+                    ((size_t)1 << leaf->shift) == a->leaf_size) {
+                    a->next_off += a->stride;
                     *va = v;
                     return 0;
                 }
-                cr_log("GPU alias leaf vanished at 0x%llx", (unsigned long long)v);
+                cr_log("GPU alias leaf vanished at 0x%llx (shift %d base 0x%llx)",
+                       (unsigned long long)v, leaf->shift, (unsigned long long)leaf->leaf_base);
                 return -1;
             }
         }
@@ -369,11 +432,13 @@ static int gpu_transfer(gpu_dma_t *g, pid_t pid, uint64_t va, void *buf,
     if (!g || g->fatal) return -1;
     uint8_t *ub = (uint8_t *)buf;
     size_t done = 0;
+    glog(g, "GPU %s start pid=%d va=0x%llx len=%zu", is_write ? "write" : "read",
+         (int)pid, (unsigned long long)va, len);
     while (done < len) {
         unsigned long pa = 0, plen = 0;
         if (kernel_proc_getpaddr(pid, (unsigned long)(va + done), &pa, &plen) || !plen) {
             cr_log("GPU paddr walk failed at 0x%llx (pid %d)",
-                      (unsigned long long)(va + done), (int)pid);
+                   (unsigned long long)(va + done), (int)pid);
             return -1;
         }
         struct gpu_leaf leaf;
@@ -385,7 +450,13 @@ static int gpu_transfer(gpu_dma_t *g, pid_t pid, uint64_t va, void *buf,
         if (chunk > plen) chunk = plen;
         if (chunk > lsize - poff) chunk = lsize - poff;
         if (chunk > XFER_MAX) chunk = XFER_MAX;
-        if (!chunk) return -1;
+        if (!chunk) {
+            cr_log("GPU chunk length became zero at 0x%llx", (unsigned long long)(va + done));
+            return -1;
+        }
+        glog(g, "GPU chunk va=0x%llx pa=0x%llx plen=0x%lx leaf_va=0x%llx shift=%d "
+             "poff=0x%zx chunk=0x%zx", (unsigned long long)(va + done),
+             (unsigned long long)pa, plen, (unsigned long long)leaf_va, leaf.shift, poff, chunk);
 
         uint64_t xfer_va = (uint64_t)(uintptr_t)g->xfer;
         uint64_t mark_va = xfer_va + XFER_MARK_OFF;
@@ -402,13 +473,17 @@ static int gpu_transfer(gpu_dma_t *g, pid_t pid, uint64_t va, void *buf,
         uint64_t alias_va = leaf_va + poff;
         uint64_t pmask = leaf_pa_mask(leaf.shift);
         uint64_t new_leaf = (leaf.old_leaf & ~pmask) | ((uint64_t)pa & pmask);
+        glog(g, "GPU PTE @0x%llx old=0x%016llx new=0x%016llx alias=0x%llx",
+             (unsigned long long)leaf.entry_kva, (unsigned long long)leaf.old_leaf,
+             (unsigned long long)new_leaf, (unsigned long long)alias_va);
         if (kernel_copyin(&new_leaf, leaf.entry_kva, 8)) {
             cr_log("GPU kernel_copyin PTE failed");
             return -1;
         }
         uint64_t chk = 0;
         if (kernel_copyout(leaf.entry_kva, &chk, 8) || chk != new_leaf) {
-            cr_log("GPU PTE read-back mismatch");
+            cr_log("GPU PTE read-back mismatch: wrote 0x%016llx read 0x%016llx",
+                   (unsigned long long)new_leaf, (unsigned long long)chk);
             g->fatal = 1;
             return -1;
         }
@@ -422,12 +497,31 @@ static int gpu_transfer(gpu_dma_t *g, pid_t pid, uint64_t va, void *buf,
             uint32_t count;
             uint64_t cmd_buf;
         } sub = { 0, 1, (uint64_t)(uintptr_t)(g->cmd + CMD_IB_OFF) };
-        int rc = ioctl(g->gc_fd, GPU_GC_SUBMIT, &sub);
+        int rc = -1, ierr = 0;
+        for (int attempt = 0; attempt < 3; attempt++) {
+            errno = 0;
+            rc = ioctl(g->gc_fd, GPU_GC_SUBMIT, &sub);
+            ierr = errno;
+            if (rc == 0) break;
+            if (attempt < 2 && (ierr == 35 || ierr == 16 || ierr == 11)) {
+                cr_log("GPU ioctl submit busy: rc %d errno %d (%s), retrying %d/2",
+                       rc, ierr, strerror(ierr), attempt + 1);
+                usleep(200000);
+                continue;
+            }
+            break;
+        }
         if (rc != 0) {
-            cr_log("GPU ioctl submit failed: rc %d errno %d", rc, errno);
-            if (kernel_copyin(&leaf.old_leaf, leaf.entry_kva, 8)) g->fatal = 1;
+            cr_log("GPU ioctl submit failed: rc %d errno %d (%s)", rc, ierr, strerror(ierr));
+            if (kernel_copyin(&leaf.old_leaf, leaf.entry_kva, 8)) {
+                cr_log("GPU PTE restore failed after ioctl error");
+                g->fatal = 1;
+            } else {
+                glog(g, "GPU PTE restored after ioctl error");
+            }
             return -1;
         }
+        glog(g, "GPU ioctl submit ok");
         int waited = 0;
         while (waited < 5000) {
             flush_range((const void *)mark, 4);
@@ -436,22 +530,28 @@ static int gpu_transfer(gpu_dma_t *g, pid_t pid, uint64_t va, void *buf,
             waited++;
         }
         if (*mark != seq) {
-            cr_log("GPU DMA marker timeout at 0x%llx", (unsigned long long)(va + done));
+            cr_log("GPU DMA marker timeout at 0x%llx after %d ms (mark=0x%x want 0x%x)",
+                   (unsigned long long)(va + done), waited, (unsigned)*mark, seq);
             g->fatal = 1;       /* leave PTE alone; the process will exit */
             return -1;
         }
+        glog(g, "GPU marker ok after %d ms", waited);
         if (kernel_copyin(&leaf.old_leaf, leaf.entry_kva, 8) ||
             kernel_copyout(leaf.entry_kva, &chk, 8) || chk != leaf.old_leaf) {
-            cr_log("GPU PTE restore failed");
+            cr_log("GPU PTE restore failed: wrote 0x%016llx read 0x%016llx",
+                   (unsigned long long)leaf.old_leaf, (unsigned long long)chk);
             g->fatal = 1;
             return -1;
         }
+        glog(g, "GPU PTE restored");
         if (!is_write) {
             flush_range(g->xfer, chunk);
             memcpy(ub + done, g->xfer, chunk);
         }
         done += chunk;
     }
+    glog(g, "GPU %s done va=0x%llx len=%zu", is_write ? "write" : "read",
+         (unsigned long long)va, len);
     return 0;
 }
 
