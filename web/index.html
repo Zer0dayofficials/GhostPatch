@@ -99,14 +99,12 @@ summary{cursor:pointer;color:var(--dim)}
 
   <aside>
     <div class="card" style="margin-bottom:16px">
-      <h2>Exemption list XO</h2>
+      <h2>Exemption list XO (sola lettura)</h2>
       <div id="exempt" class="small">Lettura lista...</div>
       <div class="toolbar" style="margin:10px 0 0">
         <button onclick="loadExempt()">Leggi lista</button>
-        <button onclick="exemptAction('add')">Aggiungi ID gioco</button>
-        <button onclick="exemptAction('remove')">Rimuovi</button>
       </div>
-      <div class="small" style="margin-top:8px">Aggiungi l'ID mentre il gioco è aperto, poi chiudilo e riavvialo: al prossimo avvio il codice non sarà XO e potrà essere usato anche il backend DMAP.</div>
+      <div class="small" style="margin-top:8px">La scrittura nella lista di esenzione XO è disabilitata: su 14.42 è un vicolo cieco confermato e provoca kernel panic.</div>
     </div>
     <div class="card">
       <h2>Log</h2>
@@ -202,14 +200,6 @@ async function loadExempt(){
     }
     $("exempt").innerHTML = `<div>${count}</div><div style="margin-top:4px">${game}</div>`;
   } catch(e) { $("exempt").textContent = "Errore: " + e.message; }
-}
-async function exemptAction(action){
-  try {
-    const d = await api("/api/exempt?action=" + encodeURIComponent(action), { method: "POST" });
-    msg(d.ok ? (d.action && d.action.message || "OK") : (d.error || "Errore"), d.ok);
-    await loadExempt();
-    await refreshLog();
-  } catch(e) { msg("Errore: " + e.message, false); }
 }
 async function refreshLog(){
   try { const d = await api("/api/logs"); if (d.ok) { const el = $("log"); el.textContent = d.log || ""; el.scrollTop = el.scrollHeight; } } catch(e){}

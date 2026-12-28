@@ -522,11 +522,8 @@ static int apply_one(const char *file, int meta_index, int dry_run, int allow_co
         use_dmap = 1;
     } else if (req_backend == CR_BACKEND_AUTO) {
         /* Prefer DMAP: a running game owns the GPU graphics pipe, so a GPU
-           submit blocks and fails (errno 35). After the XO exemption + relaunch
-           the game's .text is non-XO and DMAP handles everything; when XO writes
-           remain the plan below tells the user to exempt/relaunch. The GPU path
-           stays available on an explicit backend=gpu, and as a last resort when
-           DMAP is not available at all. */
+           submit blocks and fails (errno 35). Explicit backend=gpu still
+           forces the GPU path; GPU remains the fallback when DMAP is absent. */
         if (cr_dmap_available()) use_dmap = 1;
         else if (gpu_ready_locked() == 0) use_gpu = 1;
     } else if (gpu_ready_locked() == 0) {
@@ -550,7 +547,7 @@ static int apply_one(const char *file, int meta_index, int dry_run, int allow_co
             snprintf(msg, msg_cap, "plan failed: %s", perr);
         } else if (use_dmap && plan.xo_writes) {
             snprintf(msg, msg_cap,
-                     "DMAP cannot touch execute-only pages (%d writes): use GPU backend or add the game id to the XO exemption list and relaunch the game",
+                     "DMAP cannot touch execute-only pages (%d writes); use GPU backend explicitly or apply only non-XO data patches",
                      plan.xo_writes);
             gp_plan_free(&plan);
         } else {
@@ -886,7 +883,13 @@ static int game_self_path(const cr_target_t *t, char *out, size_t cap)
 
 static void handle_exempt(const char *method, const char *query, sb_t *sb, int *status)
 {
+    (void)query;
     *status = 200;
+    if (!strcmp(method, "POST")) {
+        cr_log("web: exemption list write request refused (writes disabled on 14.42)");
+        sb_puts(sb, "{\"ok\":false,\"error\":\"exemption list writes are disabled: writing the authmgr exemption list is a confirmed dead end on 14.42 and causes a kernel panic\"}");
+        return;
+    }
     cr_target_t t;
     char terr[160] = "";
     int running = cr_target_resolve(&t, terr, sizeof terr) == 0;
@@ -895,73 +898,11 @@ static void handle_exempt(const char *method, const char *query, sb_t *sb, int *
     int id_ok = 0;
     char id_err[160] = "";
     if (running) {
-        /* The payload's sandbox cannot reach the game's SELF file, so read the
-           authority id from the running process's ucred; fall back to the SELF
-           file only if that is unavailable. */
         if (cr_game_authid(t.pid, &gid, id_err, sizeof id_err) == 0)
             id_ok = 1;
         else if (game_self_path(&t, self_path, sizeof self_path) == 0 &&
                  cr_self_program_id(self_path, &gid, id_err, sizeof id_err) == 0)
             id_ok = 1;
-    }
-
-    int action_ok = 1;
-    char action_msg[256] = "";
-    int action_slot = -1;
-    int action_added = 0, action_already = 0, action_removed = 0;
-    if (!strcmp(method, "POST")) {
-        char action[16] = "";
-        if (!param_get(query, "action", action, sizeof action) || !action[0]) {
-            action_ok = 0;
-            snprintf(action_msg, sizeof action_msg, "missing action (add or remove)");
-        } else {
-            cr_log("web: exempt request action=%s", action);
-            if (!running) {
-                action_ok = 0;
-                snprintf(action_msg, sizeof action_msg, "no running game");
-            } else if (!id_ok) {
-                action_ok = 0;
-                snprintf(action_msg, sizeof action_msg, "%s",
-                         id_err[0] ? id_err : "cannot read game SELF id");
-            } else {
-                char xerr[192] = "";
-                if (!strcasecmp(action, "add")) {
-                    int rc = cr_xolist_add(gid, &action_slot, xerr, sizeof xerr);
-                    if (rc == 0) {
-                        action_added = 1;
-                        snprintf(action_msg, sizeof action_msg,
-                                 "id added at slot %d: close and relaunch the game for the exemption to apply",
-                                 action_slot);
-                        cr_log("exempt add %016llx slot %d (count now %d)",
-                               (unsigned long long)gid, action_slot, cr_xolist_count());
-                    } else if (rc == 1) {
-                        action_already = 1;
-                        snprintf(action_msg, sizeof action_msg,
-                                 "id already in the list at slot %d", action_slot);
-                    } else {
-                        action_ok = 0;
-                        snprintf(action_msg, sizeof action_msg, "%s",
-                                 xerr[0] ? xerr : "add failed");
-                    }
-                } else if (!strcasecmp(action, "remove")) {
-                    if (cr_xolist_remove_last(gid, xerr, sizeof xerr) == 0) {
-                        action_removed = 1;
-                        snprintf(action_msg, sizeof action_msg,
-                                 "id removed from the end of the list");
-                        cr_log("exempt remove %016llx (count now %d)",
-                               (unsigned long long)gid, cr_xolist_count());
-                    } else {
-                        action_ok = 0;
-                        snprintf(action_msg, sizeof action_msg, "%s",
-                                 xerr[0] ? xerr : "remove failed");
-                    }
-                } else {
-                    action_ok = 0;
-                    snprintf(action_msg, sizeof action_msg,
-                             "unknown action; use add or remove");
-                }
-            }
-        }
     }
 
     uint64_t ids[CR_XOLIST_MAX];
@@ -970,13 +911,7 @@ static void handle_exempt(const char *method, const char *query, sb_t *sb, int *
     int on_list = 0;
     if (id_ok && n >= 0) on_list = cr_xolist_find(gid, &slot) == 1;
 
-    sb_puts(sb, "{\"ok\":");
-    sb_puts(sb, action_ok ? "true" : "false");
-    if (!action_ok) {
-        sb_puts(sb, ",\"error\":");
-        sb_json_str(sb, action_msg);
-    }
-    sb_puts(sb, ",\"count\":");
+    sb_puts(sb, "{\"ok\":true,\"readOnly\":true,\"count\":");
     if (n >= 0) sb_printf(sb, "%d", n); else sb_puts(sb, "-1");
     sb_puts(sb, ",\"ids\":[");
     if (n >= 0) {
@@ -999,16 +934,8 @@ static void handle_exempt(const char *method, const char *query, sb_t *sb, int *
         } else sb_json_str(sb, "");
         sb_puts(sb, ",\"path\":"); sb_json_str(sb, self_path);
         sb_puts(sb, ",\"idError\":"); sb_json_str(sb, id_err);
-        sb_printf(sb, ",\"onList\":%s,\"slot\":%d,\"canRemove\":%s}",
-                  on_list ? "true" : "false", slot,
-                  (on_list && n >= 0 && slot == n - 1) ? "true" : "false");
-    }
-    if (!strcmp(method, "POST")) {
-        sb_puts(sb, ",\"action\":{\"message\":");
-        sb_json_str(sb, action_msg);
-        sb_printf(sb, ",\"added\":%s,\"already\":%s,\"removed\":%s}",
-                  action_added ? "true" : "false", action_already ? "true" : "false",
-                  action_removed ? "true" : "false");
+        sb_printf(sb, ",\"onList\":%s,\"slot\":%d,\"canRemove\":false}",
+                  on_list ? "true" : "false", slot);
     }
     sb_puts(sb, "}");
 }

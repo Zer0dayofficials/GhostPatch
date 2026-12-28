@@ -21,8 +21,8 @@ Unlike classic loaders that read/write `.text` through `mdbg` or DMAP, on 14.42 
 - Lists every `<Metadata>` compatible with TitleID, `AppVer`, `AppElf`, plus its line count.
 - **Dry-run**: resolves patterns and verifies memory through the selected backend without writing.
 - **Apply**: all-or-nothing writes with backup, read-back verification, and rollback on error.
-- Memory backends: **Auto** (GPU DMA, falls back to DMAP if the GPU cannot be opened), **GPU DMA**, **DMAP** (CPU/direct map; refuses XO pages and works only on non-XO data or exempt-launched games).
-- **XO exemption list** panel/API: reads the kernel exemption list (`0x20A4690`), shows the running game's SELF program id and whether it is listed, and lets you add/remove it. Add it while the game is open, then close and relaunch the game to have its code loaded non-XO; after that the DMAP backend can also scan/write `.text`.
+- Memory backends: **Auto** (DMAP first, GPU fallback if DMAP is unavailable), **GPU DMA**, **DMAP** (CPU/direct map; refuses XO pages and works only on non-XO data).
+- **XO exemption list** panel/API (read-only): reads the kernel exemption list (`0x20A4690`) and shows the running game's authority id and whether it is listed. Writing the list is **disabled**: on 14.42 it is a confirmed dead end and causes a kernel panic.
 - Refuses to write to execute-only pages until **Allow writing to execute-only (XO) pages** is checked (to avoid accidental tests).
 - **GPU Selftest** with detailed diagnostics: verifies GPU visibility of the transfer/command buffers, logs VMID/root, alias leaf shift, old/new PTE values, physical address, ioctl results/retries, marker latency, and the first differing byte if a copy mismatches.
 - **Game monitor** in the log: records when a game process appears/disappears, with PID, TitleID, version, executable, base and size.
@@ -104,8 +104,8 @@ Main endpoints:
 | GET | `/api/patches` | List of XML patches compatible with the running game |
 | POST | `/api/apply?file=...&meta=N&dry_run=0/1&allow_code=0/1&backend=auto|gpu|dmap` | Apply one `<Metadata>` entry |
 | POST | `/api/selftest` | GPU DMA test on its own memory |
-| GET | `/api/exempt` | Read the XO exemption list and the running game's SELF id/status |
-| POST | `/api/exempt?action=add` or `action=remove` | Add the running game's SELF id (then close/relaunch the game) or remove it from the end of the list |
+| GET | `/api/exempt` | Read the XO exemption list and the running game's authority id/status (read-only) |
+| POST | `/api/exempt` | Always refused: writing the XO exemption list is disabled on 14.42 |
 | GET | `/api/read?va=0x...&len=N` | GPU read of a game VA |
 | POST | `/api/write?va=0x...&hex=...&allow_code=0/1&backend=auto|gpu|dmap` | Write + verification |
 | GET | `/api/logs` | Latest log lines |
@@ -127,7 +127,7 @@ Main endpoints:
 
 ### Alternative: exemption list
 
-The XO exemption list is still present and unchanged (`0x20A4690`). Adding the game SELF's program id **before launch** makes the kernel skip XO when loading; this can be a complementary strategy for games launched after adding the id. The dashboard/API reads the list and can add the running game's SELF id; close and relaunch the game afterwards. The removal is restricted to the last entry for safety (the kernel reads the list without taking the lock).
+The XO exemption list is still present and unchanged (`0x20A4690`), and CheatRunner-ng can read it to show the running game's authority id and whether it is listed. **Writing to the list is disabled**: on 14.42 it is a confirmed dead end and causes a kernel panic. The `POST /api/exempt` route returns an error and the dashboard has no Add/Remove controls.
 
 ---
 
@@ -150,7 +150,7 @@ src/
   patch_engine.c/h   pattern resolution, conflicts, apply/rollback
   gpu_dma.c/h        GPU DMA via alias PTE + /dev/gc (14.42)
   mem_backend.c/h    process PTE inspection and DMAP fallback (refuses XO pages)
-  xolist.c/h         XO exemption list read/add/remove + SELF program id parser
+  xolist.c/h         XO exemption list reader (read-only) + SELF/authid parser
   target.c/h         game, PID, module, version detection
   web.c/h            HTTP server + JSON API
   cr_log.c/h         console/file/tail logging
