@@ -520,10 +520,17 @@ static int apply_one(const char *file, int meta_index, int dry_run, int allow_co
     int use_dmap = 0, use_gpu = 0;
     if (req_backend == CR_BACKEND_DMAP) {
         use_dmap = 1;
+    } else if (req_backend == CR_BACKEND_AUTO) {
+        /* Prefer DMAP: a running game owns the GPU graphics pipe, so a GPU
+           submit blocks and fails (errno 35). After the XO exemption + relaunch
+           the game's .text is non-XO and DMAP handles everything; when XO writes
+           remain the plan below tells the user to exempt/relaunch. The GPU path
+           stays available on an explicit backend=gpu, and as a last resort when
+           DMAP is not available at all. */
+        if (cr_dmap_available()) use_dmap = 1;
+        else if (gpu_ready_locked() == 0) use_gpu = 1;
     } else if (gpu_ready_locked() == 0) {
         use_gpu = 1;
-    } else if (req_backend == CR_BACKEND_AUTO) {
-        use_dmap = 1;
     }
     if (req_backend == CR_BACKEND_GPU && !use_gpu) {
         snprintf(msg, msg_cap, "GPU DMA unavailable%s", g_gpu_fatal ? " (fatal; restart PS5)" : "");
