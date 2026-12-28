@@ -6,11 +6,10 @@
 #include <ps5/kernel.h>
 
 #include "cr_log.h"
+#include "privilege.h"
 #include "target.h"
 #include "version.h"
 #include "web.h"
-
-#define SHELLCORE_AUTHID 0x4801000000000013ULL
 
 static void *game_monitor(void *arg)
 {
@@ -47,8 +46,8 @@ int main(void)
     cr_mkdirs(CR_DATA_DIR "/patches/xml");
     cr_log_rotate();
     cr_log("CheatRunner-ng %s starting (fw 0x%08x)", CR_VERSION, kernel_get_fw_version());
-    int auth = kernel_set_ucred_authid(-1, SHELLCORE_AUTHID);
-    if (auth) cr_log("shellcore authid failed: 0x%x", auth);
+    if (cr_unjail_self() != 0)
+        cr_log("continuing without full sandbox escape; game file access may be limited");
 
     pthread_t mon;
     if (pthread_create(&mon, NULL, game_monitor, NULL) == 0)
