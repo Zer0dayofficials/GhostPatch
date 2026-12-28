@@ -4,9 +4,9 @@
 
 CheatRunner-ng is a standalone ELF payload: send it to the console loader, open the HTTP dashboard (port **7422**), and it applies patches in the [illusionyy/ps-game-patch](https://github.com/illusionyy/ps-game-patch) format (`bytes`, `bytes32`, `mask`, etc.) to the memory of the running game.
 
-Unlike classic loaders that read/write `.text` through `mdbg` or DMAP, on 14.42 retail code is execute-only (XOM/NPTXO). CheatRunner-ng uses the **GPU**: it maps a shared page visible to the GPU, temporarily rewrites that page's GPU page-table leaf to point at the physical frame of the game page, runs a `PM4 DMA_DATA` copy through `/dev/gc`, and restores the PTE. The CPU process never directly touches the execute-only page.
+Unlike classic loaders that read/write `.text` through `mdbg` or DMAP, on 14.42 retail code is execute-only (XOM/NPTXO). CheatRunner-ng uses the **GPU**: it maps a shared page visible to the GPU, temporarily rewrites that page's GPU page-table leaf to point at the physical frame of the game page, runs a `PM4 DMA_DATA` copy, and restores the PTE. The CPU process never directly touches the execute-only page. The primary injection path creates a hidden user-special compute queue (`0xC0408121`) and writes `DMA_DATA` + marker packets straight into its GPU ring via the privileged doorbell ioctl (`0xC010811C`), bypassing the `FRAME_OPEN` gate on the older `/dev/gc` `GPU_GC_SUBMIT` path; that legacy path remains as a fallback when the compute queue is unavailable.
 
-> **Status:** parser, planning and build are verified. The GPU DMA backend still needs to be tested on a real console: the dashboard includes **GPU Selftest**, **Dry-run** and read/write diagnostics specifically for incremental validation. See *Limitations and safety*.
+> **Status:** parser, planning and build are verified. On a real 14.42 console (`0x14420001`) the direct compute-queue GPU backend initializes, passes **GPU Selftest** (3 alias-PTE read/write rounds, compute-path markers at 0 ms), serves `/api/read`, and applies a test patch through `backend=gpu` without taking the game's gfx-ring ownership. See *Limitations and safety*.
 
 ---
 
@@ -121,9 +121,11 @@ Main endpoints:
   - `xolist` (`auth sm sx`): `DATA_BASE + 0x20A4690` (u32 count, then u64 ids)
   - `VMSPACE_VMID`: `0x1EC`; `VMSPACE_VM_PMAP`: `0x2E8`; `PROC_P_VMSPACE`: `0x200`
   - `SHELLCORE_AUTHID`: `0x4801000000000013`
-- GPU PTE: bit 0 `VALID`, bit 5 (`0x20`) READ, bit 6 (`0x40`) WRITE, bit 54 leaf, bit 56 "more" (8 KiB table at `+0x800`).
+- GPU PTE: bit 0 `VALID`, bit 5 (`0x20`) READ, bit 6 (`0x40`) WRITE, bit 54 leaf, bit 56 "more" (8 KiB table at `+0x800`). The physical frame number occupies bits 12..47; bits 48..63 are mapping attributes (the console sets bit 50 on its GPU mappings), so GPU/CPU physical-address validation masks off the attribute bits while leaf rewrites preserve the proven replacement behavior.
 - In `vm_map_protect`, the kernel refuses `GPU_W` on pager-backed XO pages; CheatRunner-ng works around this by **never calling mprotect on the game page**, instead rewriting the leaf in its own GPU page table via `kernel_copyin` (the same technique ElNino uses for `security_flags`).
-- It has not been publicly proven that the GPU can successfully write into a 14.42 game's XO `.text`: selftest and dry-run exist to validate the path safely before code writes. On a GPU timeout the PTE is left untouched and the payload reports `GPU fatal: restart the PS5`.
+- Compute-queue injection uses `/dev/gc` queue magic set 1 (`0x0769c766/0x72e8e3c1/0xdb72af28/0xd245ed58`), which the kernel maps to the hidden HQD tuple `(me=2, pipe=3, queue=4, param=0x14)`. It allocates a 16 KiB PQ ring (`ring_code=0xc`), an RPTR report page and a 4 KiB EOP ring in a 64 KiB GPU-visible shm mapping, saves/clears/restores the softc GC queue-creation owner (`softc+0x41338`) around create/destroy, and only rings the doorbell after the ring bytes are cache-flushed. Each batch is an ACB-style `DMA_DATA` followed by an 8-dword `RELEASE_MEM` cache-flush marker (action `0x14`, event index 5, gcr `0x703`, data_sel 1). The queue is destroyed/recreated if the ring approaches its end so the doorbell WPTR never reaches `0x1000` (which the kernel rejects).
+- Every stage-2 `/dev/gc` ioctl also enters the kernel's `own_gfx_ring` gate (`softc+0x412b8`). After every queue-create/doorbell/destroy (and every legacy submit) CheatRunner-ng immediately calls ioctl `0xC0048116` (the same `gc_imdone_main` release GnmDriver uses), and it closes the GPU session when idle, so the payload never leaves a game sleeping on `other process uses gfx`. Kernel GC structure addresses are computed relative to `KERNEL_ADDRESS_DATA_BASE`, which also handles the `0x14420001` build stamp and any boot-time kernel slide.
+- Selftest and `/api/read` have been verified against a running game, and an XML test patch applied with `backend=gpu` writes/verifies a game page without blocking the game's gfx ownership. On a GPU timeout the PTE is left untouched and the payload reports `GPU fatal: restart the PS5`.
 
 ### Alternative: exemption list
 
@@ -149,6 +151,7 @@ src/
   game_patch.c/h     PS-Game-Patch XML parser (from ps5upload, GPLv3)
   patch_engine.c/h   pattern resolution, conflicts, apply/rollback
   gpu_dma.c/h        GPU DMA via alias PTE + /dev/gc (14.42)
+  gpu_compute.c/h    direct user-special compute queue ring/doorbell injector
   mem_backend.c/h    process PTE inspection and DMAP fallback (refuses XO pages)
   xolist.c/h         XO exemption list reader (read-only) + SELF/authid parser
   target.c/h         game, PID, module, version detection

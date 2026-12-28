@@ -230,7 +230,9 @@ static void clflush_range(const void *p, size_t n)
     __asm__ volatile("mfence" ::: "memory");
 }
 
-/* ---- persistent GPU state ------------------------------------------- */
+/* ---- on-demand GPU state ---------------------------------------------
+   Open /dev/gc and the compute queue for one request, then close them when
+   idle so the payload never holds GC/gfx ownership while a game runs. */
 
 static gpu_dma_t *g_gpu;
 static int g_gpu_fatal;
@@ -252,11 +254,17 @@ static int gpu_ready_locked(void)
 
 static void gpu_finish_locked(void)
 {
-    if (g_gpu && !gpu_dma_fatal(g_gpu)) gpu_dma_reset(g_gpu);
-    if (g_gpu && gpu_dma_fatal(g_gpu)) {
+    if (!g_gpu) return;
+    if (gpu_dma_fatal(g_gpu)) {
         g_gpu_fatal = 1;
         cr_log("GPU DMA is in a fatal state: restart the PS5 before more GPU work");
+        return;
     }
+    /* Close the GPU session when idle: destroy any compute queue, release the
+       legacy gfx owner if it was ever taken, unmap shm, and drop /dev/gc so
+       the payload cannot block a game that starts later. */
+    gpu_dma_close(g_gpu);
+    g_gpu = NULL;
 }
 
 enum {
@@ -771,9 +779,10 @@ static void handle_read(const char *query, sb_t *sb, int *status)
     uint8_t *b = (uint8_t *)malloc((size_t)len);
     int rc = -1;
     pthread_mutex_lock(&g_gpu_mtx);
-    if (b && gpu_ready_locked() == 0) rc = gpu_dma_read_va(g_gpu, t.pid, va, b, (size_t)len);
-    if (rc == 0) gpu_finish_locked();
-    else if (g_gpu && gpu_dma_fatal(g_gpu)) g_gpu_fatal = 1;
+    if (b && gpu_ready_locked() == 0) {
+        rc = gpu_dma_read_va(g_gpu, t.pid, va, b, (size_t)len);
+        gpu_finish_locked();
+    }
     pthread_mutex_unlock(&g_gpu_mtx);
     if (rc != 0) {
         sb_puts(sb, "{\"ok\":false,\"error\":\"GPU read failed\"}");

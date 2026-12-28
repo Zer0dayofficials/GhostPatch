@@ -16,12 +16,14 @@ extern int kernel_proc_getpaddr(pid_t pid, unsigned long vaddr,
 static int walk_pte(pid_t pid, uint64_t va, uint64_t *pte_out, uint64_t *paddr_out)
 {
     unsigned long proc = (unsigned long)kernel_get_proc(pid);
-    uint64_t vmspace = 0, pmap = 0, pml4 = 0, cr3 = 0, pte = 0;
+    uint64_t vmspace = 0, pml4 = 0, cr3 = 0, pte = 0;
     if (!proc) return -1;
+    /* VMSPACE_VM_PMAP is the embedded struct pmap inside vmspace; its
+       pm_pml4 and cr3-equivalent fields are at +0x20 and +0x28 (verified
+       against the SDK's kernel_proc_getpaddr implementation). */
     if (kernel_copyout(proc + KERNEL_OFFSET_PROC_P_VMSPACE, &vmspace, 8) ||
-        kernel_copyout(vmspace + VMSPACE_VM_PMAP, &pmap, 8) ||
-        kernel_copyout(pmap + 0x20, &pml4, 8) ||
-        kernel_copyout(pmap + 0x28, &cr3, 8))
+        kernel_copyout(vmspace + VMSPACE_VM_PMAP + 0x20, &pml4, 8) ||
+        kernel_copyout(vmspace + VMSPACE_VM_PMAP + 0x28, &cr3, 8))
         return -1;
     pte = cr3;
     for (int shift = 39; shift >= 12; shift -= 9) {

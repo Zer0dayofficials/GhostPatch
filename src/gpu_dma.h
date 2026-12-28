@@ -22,10 +22,14 @@ with this program; if not, see <http://www.gnu.org/licenses/>. */
 
 /* GPU DMA backend for firmware 14.42 (and the same 14.x layout).
    It maps a fresh GPU-visible shm page, rewrites that page's GPU PTE to
-   point at the target physical frame, submits a PM4 DMA_DATA copy through
-   /dev/gc, waits for a PM4 marker, and restores the PTE. Every transfer
-   uses a never-before-used GPU leaf, so a stale GPU TLB entry cannot redirect
-   a later transfer. The CPU never touches an execute-only page directly. */
+   point at the target physical frame, submits a PM4 DMA_DATA copy, waits
+   for a PM4 marker, and restores the PTE. The preferred path injects the
+   copy into the ring of a hidden user-special compute queue (gpu_compute.c)
+   and releases the kernel gfx-ring owner right after every ioctl; the legacy
+   /dev/gc GPU_GC_SUBMIT path remains as fallback and also releases the owner
+   after each successful submit. Every transfer uses a never-before-used GPU
+   leaf, so a stale GPU TLB entry cannot redirect a later transfer. The CPU
+   never touches an execute-only page directly. */
 
 typedef struct gpu_dma gpu_dma_t;
 
