@@ -152,6 +152,20 @@ int cr_xolist_remove_last(uint64_t id, char *err, size_t err_cap)
     return 0;
 }
 
+int cr_game_authid(pid_t pid, uint64_t *id, char *err, size_t err_cap)
+{
+    if (err && err_cap) err[0] = '\0';
+    uint64_t a = kernel_get_ucred_authid(pid);
+    if ((a >> 60) != 4 || !a) {
+        if (err && err_cap)
+            snprintf(err, err_cap, "ucred authid 0x%llx is not a program id",
+                     (unsigned long long)a);
+        return -1;
+    }
+    *id = a;
+    return 0;
+}
+
 int cr_self_program_id(const char *path, uint64_t *id, char *err, size_t err_cap)
 {
     if (err && err_cap) err[0] = '\0';

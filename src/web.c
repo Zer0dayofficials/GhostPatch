@@ -894,9 +894,16 @@ static void handle_exempt(const char *method, const char *query, sb_t *sb, int *
     uint64_t gid = 0;
     int id_ok = 0;
     char id_err[160] = "";
-    if (running && game_self_path(&t, self_path, sizeof self_path) == 0 &&
-        cr_self_program_id(self_path, &gid, id_err, sizeof id_err) == 0)
-        id_ok = 1;
+    if (running) {
+        /* The payload's sandbox cannot reach the game's SELF file, so read the
+           authority id from the running process's ucred; fall back to the SELF
+           file only if that is unavailable. */
+        if (cr_game_authid(t.pid, &gid, id_err, sizeof id_err) == 0)
+            id_ok = 1;
+        else if (game_self_path(&t, self_path, sizeof self_path) == 0 &&
+                 cr_self_program_id(self_path, &gid, id_err, sizeof id_err) == 0)
+            id_ok = 1;
+    }
 
     int action_ok = 1;
     char action_msg[256] = "";
