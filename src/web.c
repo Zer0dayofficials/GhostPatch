@@ -27,6 +27,7 @@
 #include "cr_log.h"
 #include "game_patch.h"
 #include "patch_engine.h"
+#include "gpu_compute.h"
 #include "gpu_dma.h"
 #include "mem_backend.h"
 #include "target.h"
@@ -238,12 +239,60 @@ static gpu_dma_t *g_gpu;
 static int g_gpu_fatal;
 static pthread_mutex_t g_gpu_mtx = PTHREAD_MUTEX_INITIALIZER;
 
+/* Opening /dev/gc while GRBM_STATUS.GUI_ACTIVE is set makes the 14.42
+   driver run its primary-ring/microcode reset sequence, which destroys the
+   running game's graphics state. Stop the game briefly until the GPU drains
+   (GUI_ACTIVE clears), perform the open, then resume the game. If the GPU
+   does not drain, refuse the open rather than resetting the game. */
+static int gpu_pause_game_for_open(pid_t pid)
+{
+    uint32_t st = 0;
+    int have_st = gpu_compute_grbm_status(&st) == 0;
+    cr_log("GPU open: game pid %d, pausing (%s0x%08x) to open /dev/gc safely",
+           (int)pid, have_st ? "GRBM_STATUS " : "GRBM_STATUS unavailable ",
+           have_st ? st : 0u);
+    if (kill(pid, SIGSTOP) != 0) {
+        cr_log("GPU open: SIGSTOP pid %d failed: errno %d (%s); aborting open",
+               (int)pid, errno, strerror(errno));
+        return -1;
+    }
+    int idle = 0;
+    for (int i = 0; i < 250; i++) {
+        if (gpu_compute_grbm_status(&st) == 0 && (st & 0x80000000u) == 0) {
+            idle = 1;
+            break;
+        }
+        usleep(2000);
+    }
+    if (!idle) {
+        cr_log("GPU open: GRBM_STATUS 0x%08x did not go idle after pausing pid %d; "
+               "aborting open to avoid GPU reset", st, (int)pid);
+        (void)kill(pid, SIGCONT);
+        return -1;
+    }
+    cr_log("GPU open: GRBM_STATUS 0x%08x idle, opening /dev/gc", st);
+    return 0;
+}
+
 /* Caller holds g_gpu_mtx. */
 static int gpu_ready_locked(void)
 {
     if (g_gpu_fatal) return -1;
     if (!g_gpu) {
+        cr_target_t t;
+        char terr[160] = "";
+        pid_t pause_pid = 0;
+        if (cr_target_resolve(&t, terr, sizeof terr) == 0) {
+            if (gpu_pause_game_for_open(t.pid) != 0)
+                return -1;
+            pause_pid = t.pid;
+        }
         g_gpu = gpu_dma_open();
+        if (pause_pid > 0) {
+            if (kill(pause_pid, SIGCONT) != 0)
+                cr_log("GPU open: SIGCONT pid %d failed: errno %d (%s)",
+                       (int)pause_pid, errno, strerror(errno));
+        }
         if (!g_gpu) {
             cr_log("GPU open failed");
             return -1;
@@ -759,6 +808,39 @@ static void handle_selftest(const char *query, sb_t *sb, int *status)
     sb_puts(sb, "}");
 }
 
+extern unsigned long KERNEL_ADDRESS_DMAP_BASE;
+
+static void handle_kprobe(const char *query, sb_t *sb, int *status)
+{
+    (void)query;
+    *status = 200;
+    uint64_t db = (uint64_t)(uintptr_t)KERNEL_ADDRESS_DATA_BASE;
+    uint64_t tb = (uint64_t)(uintptr_t)KERNEL_ADDRESS_TEXT_BASE;
+    uint64_t dmap = (uint64_t)KERNEL_ADDRESS_DMAP_BASE;
+    uint64_t off = 0xffffffff809301e1ull - 0xffffffff80ef0000ull;
+    uint64_t addr = db + off;
+    uint64_t pa = 0, pte = 0;
+    int wr = (int)cr_kernel_phys(addr, &pa, &pte);
+    uint8_t kb[6] = {0}, dbuf[6] = {0};
+    int rk = kernel_copyout((intptr_t)addr, kb, 6);
+    int rd = -1;
+    if (wr == 0) rd = kernel_copyout((intptr_t)(dmap + pa), dbuf, 6);
+    char ks[32] = "", ds[32] = "";
+    for (int i = 0; i < 6; i++) {
+        snprintf(ks + i * 2, 3, "%02x", kb[i]);
+        snprintf(ds + i * 2, 3, "%02x", dbuf[i]);
+    }
+    cr_log("kprobe: text=0x%llx data=0x%llx dmap=0x%llx addr=0x%llx "
+           "walk=%d pte=0x%llx pa=0x%llx rk=%d rd=%d k=%s d=%s",
+           (unsigned long long)tb, (unsigned long long)db,
+           (unsigned long long)dmap, (unsigned long long)addr,
+           wr, (unsigned long long)pte, (unsigned long long)pa,
+           rk, rd, ks, ds);
+    sb_puts(sb, "{\"ok\":true,\"walk\":");
+    sb_printf(sb, "%d,\"pte\":\"0x%llx\",\"pa\":\"0x%llx\",\"rk\":%d,\"rd\":%d,\"k\":\"%s\",\"d\":\"%s\"}",
+              wr, (unsigned long long)pte, (unsigned long long)pa, rk, rd, ks, ds);
+}
+
 static void handle_read(const char *query, sb_t *sb, int *status)
 {
     *status = 200;
@@ -775,11 +857,13 @@ static void handle_read(const char *query, sb_t *sb, int *status)
         sb_puts(sb, "{\"ok\":false,\"error\":"); sb_json_str(sb, err); sb_puts(sb, "}");
         return;
     }
+    int verbose = parse_int_param(query, "verbose", 0) != 0;
     cr_log("web: read request va=0x%llx len=%d", (unsigned long long)va, len);
     uint8_t *b = (uint8_t *)malloc((size_t)len);
     int rc = -1;
     pthread_mutex_lock(&g_gpu_mtx);
     if (b && gpu_ready_locked() == 0) {
+        if (verbose) gpu_dma_set_verbose(g_gpu, 1);
         rc = gpu_dma_read_va(g_gpu, t.pid, va, b, (size_t)len);
         gpu_finish_locked();
     }
@@ -1030,6 +1114,8 @@ static void handle_request(int fd, const char *method, const char *path, const c
         handle_apply(query, &sb, &status);
     } else if (!strcmp(method, "POST") && !strcmp(path, "/api/selftest")) {
         handle_selftest(query, &sb, &status);
+    } else if (!strcmp(method, "GET") && !strcmp(path, "/api/kprobe")) {
+        handle_kprobe(query, &sb, &status);
     } else if (!strcmp(method, "GET") && !strcmp(path, "/api/logs")) {
         handle_logs(query, &sb, &status);
     } else if (!strcmp(method, "GET") && !strcmp(path, "/api/exempt")) {

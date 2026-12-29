@@ -261,14 +261,6 @@ gpu_dma_t *gpu_dma_open(void)
     g->gc_fd = g->buf_fd = g->alias_fd = -1;
     g->fallback_phys = -1;
 
-    g->gc_fd = open("/dev/gc", O_RDWR);
-    if (g->gc_fd < 0) {
-        cr_log("GPU open /dev/gc failed: errno %d (%s)", errno, strerror(errno));
-        free(g);
-        return NULL;
-    }
-    cr_log("GPU open: /dev/gc fd %d", g->gc_fd);
-
     g->buf_fd = shm_open(SHM_ANON, O_RDWR | O_CREAT, 0777);
     if (g->buf_fd < 0 || ftruncate(g->buf_fd, 2 * 0x10000) != 0) {
         cr_log("GPU shm_open(buf) failed: errno %d", errno);
@@ -310,6 +302,13 @@ gpu_dma_t *gpu_dma_open(void)
               (unsigned long long)g->root);
     check_gpu_mapping(g, (uint64_t)(uintptr_t)g->xfer, "xfer");
     check_gpu_mapping(g, (uint64_t)(uintptr_t)g->cmd, "cmd");
+
+    g->gc_fd = open("/dev/gc", O_RDWR);
+    if (g->gc_fd < 0) {
+        cr_log("GPU open /dev/gc failed: errno %d (%s)", errno, strerror(errno));
+        goto fail;
+    }
+    cr_log("GPU open: /dev/gc fd %d", g->gc_fd);
 
     /* Prefer the direct compute ring/doorbell path: it is independent of the
        graphics FRAME_OPEN owner gate. If queue creation or mapping validation

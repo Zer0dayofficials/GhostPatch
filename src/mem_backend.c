@@ -51,6 +51,15 @@ int cr_page_xo(pid_t pid, uint64_t va, int *is_xo)
     return 0;
 }
 
+int cr_kernel_phys(uint64_t va, uint64_t *paddr, uint64_t *pte_out)
+{
+    uint64_t pte = 0, pa = 0;
+    if (walk_pte(0, va, &pte, &pa) != 0) return -1;
+    if (paddr) *paddr = pa;
+    if (pte_out) *pte_out = pte;
+    return 0;
+}
+
 int cr_dmap_available(void)
 {
     return KERNEL_ADDRESS_DMAP_BASE != 0;

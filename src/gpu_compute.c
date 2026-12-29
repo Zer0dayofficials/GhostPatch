@@ -37,20 +37,33 @@ with this program; if not, see <http://www.gnu.org/licenses/>. */
 #define GC_IOCTL_QUEUE_DESTROY  0xC00C810Eu
 #define GC_IOCTL_GFX_RELEASE    0xC0048116u
 
-/* Queue-create magic tuple table 1: resolves in-kernel to
-   (me=2, pipe=3, queue=4, param=0x14). This hidden HQD slot is outside the
-   regular Gnm MapComputeQueue pipe range (0..6) and is not the AGC user
-   special queue tuple (2,3,5), so it is unlikely to collide with a running
-   game's existing compute queue. */
+/* Queue-create magic tuples and their in-kernel HQD identities. Slot 60
+   (me=2, pipe=3, queue=4, VQID=0x14) and slot 61 (me=2, pipe=3, queue=5,
+   VQID=0x15) are outside the 56 direct (me,pipe,queue) slots. Native games
+   such as PPSA01547 reserve every direct slot 0..55 in their GC context, so
+   these hidden slots are the ones left available while a game is running. */
 #define GC_MAGIC1 0x0769c766u
 #define GC_MAGIC2 0x72e8e3c1u
 #define GC_MAGIC3 0xdb72af28u
 #define GC_TOKEN  0xd245ed58u
 
-#define GC_QUEUE_ME    2u
-#define GC_QUEUE_PIPE  3u
-#define GC_QUEUE_IDX   4u
-#define GC_QUEUE_SLOT  ((GC_QUEUE_ME - 1u) * 32u + GC_QUEUE_PIPE * 8u + GC_QUEUE_IDX)
+#define GC_MAGIC2_0 0xaf1e80b7u
+#define GC_MAGIC2_1 0x8b4cdd90u
+#define GC_MAGIC2_2 0x99f68d6cu
+#define GC_MAGIC2_3 0xe5fcc174u
+
+#define GC_MAGIC1_SLOT 60u
+#define GC_MAGIC2_SLOT 61u
+#define GC_MAGIC1_VQID 0x14u
+#define GC_MAGIC2_VQID 0x15u
+
+/* Direct tuple limits enforced by the 14.42 queue-create handler. */
+#define GC_QUEUE_ME_MAX   2u
+#define GC_QUEUE_PIPE_MAX 4u
+#define GC_QUEUE_IDX_MAX  8u
+#define GC_QUEUE_SLOTS    64u
+#define GC_VQID_MAX       1024u
+#define GC_CTX_MAX       16
 
 #define RING_CODE     0xcu                  /* 4096 dwords = 16 KiB */
 #define RING_DWORDS   (1u << RING_CODE)
@@ -86,12 +99,21 @@ _Static_assert(SHM_USED <= SHM_BYTES, "compute shm layout fits 64 KiB");
 #define GC_SOFTC_FALLBACK_OFF  0x2c90aa0ull /* 0xffffffff83b80aa0 */
 #define GC_OWNER_OFF           0x41338ull
 #define GC_GFX_OWNER_OFF       0x412b8ull
+#define GC_GFX_RING_OWNER_OFF  0x41288ull
+#define GC_OWNER_LIST_OFF      0x412a8ull
+#define GC_OWNER_LIST_TAIL_OFF 0x412b0ull
+#define GC_OWNER_WAIT_OFF      0x412c0ull
+#define GC_OWNER_PID_OFF       0x41290ull
+#define GC_SUSPEND_SLOTS_OFF   0x41208ull
+#define GC_SUSPEND_SLOT_STRIDE 0x20ull
+#define GC_SUSPEND_SLOT_COUNT  3u
 #define GC_CLIENT_SLOTS_OFF    0x411d8ull
 #define GC_CTX_PID_OFF         0x2cull
-#define GC_CTX_MAIN_FLAG_OFF   0x5b0ull
-#define GC_CTX_CLAIM_FLAG_OFF  0x5b3ull
 #define GC_CTX_QUEUE_BUSY_OFF  0x64ull
 #define GC_CTX_QUEUE_TABLE_OFF 0x168ull
+#define GC_CTX_SUSPEND_OFF     0x188ull
+#define GC_CTX_MAIN_FLAG_OFF   0x5b0ull
+#define GC_CTX_CLAIM_FLAG_OFF  0x5b3ull
 
 struct gpu_compute {
     int      fd;
@@ -114,14 +136,37 @@ struct gpu_compute {
     uint64_t ctx;
     int      have_softc;
     int      have_ctx;
+    uint32_t q_me;
+    uint32_t q_pipe;
+    uint32_t q_idx;
+    uint32_t q_slot;
+    uint32_t q_vqid;
+    int      q_magic;
     char     last_error[192];
 };
 
+struct queue_pick {
+    uint32_t me;
+    uint32_t pipe;
+    uint32_t idx;
+    uint32_t slot;
+    uint32_t vqid;
+    int      magic;      /* 0 direct, 1 magic set1, 2 magic set2 */
+};
+
+struct ctx_gate {
+    int      active;
+    uint64_t saved;
+};
+
+/* First three dwords identify the queue either as a magic tuple or, for the
+   values used here, directly as (me, pipe, queue). In direct mode dword3 is
+   CP_HQD_VMID.VQID. */
 struct gc_queue_create_arg {
-    uint32_t magic1;
-    uint32_t magic2;
-    uint32_t magic3;
-    uint32_t token;
+    uint32_t word0;
+    uint32_t word1;
+    uint32_t word2;
+    uint32_t word3;
     uint64_t ring_va;
     uint64_t rptr_va;
     uint64_t mmio_base;
@@ -140,15 +185,14 @@ struct gc_queue_doorbell_arg {
 };
 
 struct gc_queue_destroy_arg {
-    uint32_t magic1;
-    uint32_t magic2;
-    uint32_t magic3;
+    uint32_t dword0;
+    uint32_t dword1;
+    uint32_t dword2;
 };
 
 _Static_assert(sizeof(struct gc_queue_create_arg) == 0x40, "queue create arg size");
 _Static_assert(sizeof(struct gc_queue_doorbell_arg) == 0x10, "doorbell arg size");
 _Static_assert(sizeof(struct gc_queue_destroy_arg) == 0x0c, "queue destroy arg size");
-_Static_assert(GC_QUEUE_SLOT == 60, "magic set1 queue slot");
 
 struct owner_guard {
     int      armed;
@@ -208,9 +252,61 @@ static int kwrite64(uint64_t addr, uint64_t value)
     return kernel_copyin(&value, (intptr_t)addr, sizeof value) == 0 ? 0 : -1;
 }
 
+static int kwrite32(uint64_t addr, uint32_t value)
+{
+    return kernel_copyin(&value, (intptr_t)addr, sizeof value) == 0 ? 0 : -1;
+}
+
 static int kernel_ptr_ok(uint64_t p)
 {
     return (p >> 48) == 0xffffu;
+}
+
+#define GPU_MMIO_HANDLE_OFF    0x2efa538ull
+#define GPU_GRBM_STATUS_REG    0x2004u
+
+int gpu_compute_grbm_status(uint32_t *status)
+{
+    if (!status) return -1;
+    uint64_t data_base = (uint64_t)(uintptr_t)KERNEL_ADDRESS_DATA_BASE;
+    uint64_t mmio = 0;
+    if (kread64(data_base + GPU_MMIO_HANDLE_OFF, &mmio) != 0 ||
+        !kernel_ptr_ok(mmio))
+        return -1;
+    return kernel_copyout((intptr_t)(mmio + (uint64_t)GPU_GRBM_STATUS_REG * 4u),
+                          status, sizeof *status) == 0 ? 0 : -1;
+}
+
+/* The generic /dev/gc ioctl entry checks ctx+0x188 (the context's suspend
+   slot) and, only when it is non-NULL, calls own_gfx_ring(). own_gfx_ring()
+   waits for the running game to release gfx ownership, which native games
+   hold for their whole lifetime. Temporarily hide only OUR context's suspend
+   pointer around the privileged queue ioctls: own_gfx_ring() is skipped and
+   the ioctl runs without taking, releasing, or clobbering the game's gfx
+   ownership. The pointer is restored immediately afterwards. Our own ctx is
+   private to this process, unlike the global softc flag/gfx-owner fields. */
+static struct ctx_gate ctx_gate_enter(gpu_compute_t *q)
+{
+    struct ctx_gate g = { 0, 0 };
+    if (!q || !q->have_ctx || !q->ctx) return g;
+    uint64_t slot = 0;
+    if (kread64(q->ctx + GC_CTX_SUSPEND_OFF, &slot) != 0 || !slot) return g;
+    if (kwrite64(q->ctx + GC_CTX_SUSPEND_OFF, 0) != 0) {
+        qlog(q, "GPU compute: could not hide ctx suspend slot 0x%llx",
+             (unsigned long long)slot);
+        return g;
+    }
+    g.active = 1;
+    g.saved = slot;
+    return g;
+}
+
+static void ctx_gate_leave(gpu_compute_t *q, struct ctx_gate g)
+{
+    if (!g.active || !q || !q->ctx) return;
+    if (kwrite64(q->ctx + GC_CTX_SUSPEND_OFF, g.saved) != 0)
+        qerr(q, "GPU compute: failed to restore ctx suspend slot 0x%llx",
+             (unsigned long long)g.saved);
 }
 
 static void owner_guard_begin(gpu_compute_t *q, struct owner_guard *g)
@@ -285,15 +381,17 @@ static void discover_kernel_context(gpu_compute_t *q)
     if (q->have_ctx) {
         uint32_t vmid = 0;
         uint8_t main_flag = 0, claim = 0;
-        uint64_t owner = 0, gfx_owner = 0;
+        uint64_t owner = 0, gfx_owner = 0, suspend = 0;
         (void)kread32(q->ctx, &vmid);
         (void)kread8(q->ctx + GC_CTX_MAIN_FLAG_OFF, &main_flag);
         (void)kread8(q->ctx + GC_CTX_CLAIM_FLAG_OFF, &claim);
         (void)kread64(q->softc + GC_OWNER_OFF, &owner);
         (void)kread64(q->softc + GC_GFX_OWNER_OFF, &gfx_owner);
+        (void)kread64(q->ctx + GC_CTX_SUSPEND_OFF, &suspend);
         cr_log("GPU compute: ctx 0x%llx vmid %u main_flag %u claim %u "
-               "gc_owner 0x%llx gfx_owner 0x%llx",
+               "suspend 0x%llx gc_owner 0x%llx gfx_owner 0x%llx",
                (unsigned long long)q->ctx, vmid, main_flag, claim,
+               (unsigned long long)suspend,
                (unsigned long long)owner, (unsigned long long)gfx_owner);
     } else {
         uint64_t gfx_owner = 0;
@@ -311,6 +409,188 @@ static void discover_kernel_context(gpu_compute_t *q)
     }
 }
 
+static void vqid_set(uint32_t bits[GC_VQID_MAX / 32], uint32_t v)
+{
+    if (v < GC_VQID_MAX) bits[v >> 5] |= 1u << (v & 31u);
+}
+
+static int vqid_is_set(const uint32_t bits[GC_VQID_MAX / 32], uint32_t v)
+{
+    return v < GC_VQID_MAX && (bits[v >> 5] & (1u << (v & 31u))) != 0;
+}
+
+static void scan_one_ctx(gpu_compute_t *q, uint64_t ctx, int is_ours,
+                         uint64_t *busy_mask,
+                         uint32_t used_vqid[GC_VQID_MAX / 32])
+{
+    uint32_t busy[GC_QUEUE_SLOTS];
+    memset(busy, 0, sizeof busy);
+    if (kernel_copyout((intptr_t)(ctx + GC_CTX_QUEUE_BUSY_OFF), busy, sizeof busy) != 0) {
+        qlog(q, "GPU compute: cannot read ctx 0x%llx busy table",
+             (unsigned long long)ctx);
+        return;
+    }
+    uint64_t mask = 0;
+    for (uint32_t s = 0; s < GC_QUEUE_SLOTS; s++) {
+        if (busy[s]) {
+            mask |= 1ull << s;
+            /* Observed 14.42 direct queues use VQID = slot + 1. Mark it so a
+               direct fallback tuple never reuses an active VQID. */
+            if (s < GC_MAGIC1_SLOT) vqid_set(used_vqid, s + 1u);
+        }
+    }
+    if (!mask) return;
+    *busy_mask |= mask;
+
+    uint32_t pid = 0;
+    uint8_t main_flag = 0;
+    (void)kread32(ctx + GC_CTX_PID_OFF, &pid);
+    (void)kread8(ctx + GC_CTX_MAIN_FLAG_OFF, &main_flag);
+    if (!is_ours) {
+        cr_log("GPU compute: other ctx 0x%llx pid %u main %u busy 0x%016llx "
+               "(direct %u/56, magic1 %s, magic2 %s)",
+               (unsigned long long)ctx, pid, main_flag, (unsigned long long)mask,
+               (unsigned)(__builtin_popcountll(mask & 0x00ffffffffffffffull)),
+               (mask & (1ull << GC_MAGIC1_SLOT)) ? "busy" : "free",
+               (mask & (1ull << GC_MAGIC2_SLOT)) ? "busy" : "free");
+    }
+
+    /* If a magic slot is marked busy, inspect its queue object for diagnostics
+       and reserve its VQID. Normally games never touch slots 60/61. */
+    uint64_t table = 0;
+    int have_table = kread64(ctx + GC_CTX_QUEUE_TABLE_OFF, &table) == 0 &&
+                     kernel_ptr_ok(table);
+    for (uint32_t s = GC_MAGIC1_SLOT; s <= GC_MAGIC2_SLOT; s++) {
+        if (!(mask & (1ull << s)) || !have_table) continue;
+        uint64_t qobj = 0;
+        if (kread64(table + (uint64_t)s * 8u, &qobj) != 0 || !kernel_ptr_ok(qobj))
+            continue;
+        uint32_t me = 0, pipe = 0, idx = 0, vqid = 0, flags = 0;
+        (void)kread32(qobj + 0x00, &me);
+        (void)kread32(qobj + 0x04, &pipe);
+        (void)kread32(qobj + 0x08, &idx);
+        (void)kread32(qobj + 0x4c, &vqid);
+        (void)kread32(qobj + 0x50, &flags);
+        vqid_set(used_vqid, vqid & (GC_VQID_MAX - 1u));
+        cr_log("GPU compute:   magic slot %u tuple (%u,%u,%u) vqid 0x%x flags 0x%x",
+               s, me, pipe, idx, vqid, flags);
+    }
+}
+
+static uint64_t scan_active_queues(gpu_compute_t *q,
+                                   uint32_t used_vqid[GC_VQID_MAX / 32])
+{
+    memset(used_vqid, 0, sizeof(uint32_t) * (GC_VQID_MAX / 32));
+    vqid_set(used_vqid, GC_MAGIC1_VQID);
+    vqid_set(used_vqid, GC_MAGIC2_VQID);
+    if (!q || !q->have_softc) return 0;
+
+    uint64_t ctxs[GC_CTX_MAX];
+    int n = 0;
+    if (q->have_ctx && q->ctx && n < GC_CTX_MAX)
+        ctxs[n++] = q->ctx;
+    for (unsigned i = 0; i < 6 && n < GC_CTX_MAX; i++) {
+        uint64_t c = 0;
+        if (kread64(q->softc + GC_CLIENT_SLOTS_OFF + (uint64_t)i * 8u, &c) == 0 &&
+            kernel_ptr_ok(c))
+            ctxs[n++] = c;
+    }
+    uint64_t owner = 0;
+    if (n < GC_CTX_MAX &&
+        kread64(q->softc + GC_OWNER_OFF, &owner) == 0 &&
+        kernel_ptr_ok(owner))
+        ctxs[n++] = owner;
+    if (n < GC_CTX_MAX &&
+        kread64(q->softc + GC_GFX_OWNER_OFF, &owner) == 0 &&
+        kernel_ptr_ok(owner))
+        ctxs[n++] = owner;
+
+    uint64_t busy_mask = 0;
+    for (int i = 0; i < n; i++) {
+        int dup = 0;
+        for (int j = 0; j < i; j++) {
+            if (ctxs[j] == ctxs[i]) { dup = 1; break; }
+        }
+        if (dup) continue;
+        int ours = q->have_ctx && ctxs[i] == q->ctx;
+        scan_one_ctx(q, ctxs[i], ours, &busy_mask, used_vqid);
+    }
+    return busy_mask;
+}
+
+static int pick_queue_tuple(gpu_compute_t *q, struct queue_pick *out)
+{
+    uint32_t used_vqid[GC_VQID_MAX / 32];
+    uint64_t busy = scan_active_queues(q, used_vqid);
+
+    struct queue_pick best;
+    memset(&best, 0, sizeof best);
+
+    /* Prefer the kernel's hidden magic queues (slots 60/61). Games reserve all
+       56 direct tuples (0..55) in their own GC context; these two slots stay
+       outside that range and are free while a native game runs. */
+    if (!(busy & (1ull << GC_MAGIC1_SLOT))) {
+        best.me = 2; best.pipe = 3; best.idx = 4;
+        best.slot = GC_MAGIC1_SLOT; best.vqid = GC_MAGIC1_VQID; best.magic = 1;
+    } else if (!(busy & (1ull << GC_MAGIC2_SLOT))) {
+        best.me = 2; best.pipe = 3; best.idx = 5;
+        best.slot = GC_MAGIC2_SLOT; best.vqid = GC_MAGIC2_VQID; best.magic = 2;
+    } else {
+        int best_score = -1;
+        for (uint32_t me = 1; me <= GC_QUEUE_ME_MAX; me++) {
+            for (uint32_t pipe = 0; pipe < GC_QUEUE_PIPE_MAX; pipe++) {
+                if (me == 2 && pipe == 3) continue; /* magic-only range */
+                for (uint32_t idx = 0; idx < GC_QUEUE_IDX_MAX; idx++) {
+                    uint32_t slot = (me - 1u) * 32u + pipe * 8u + idx;
+                    if (busy & (1ull << slot)) continue;
+                    int group = (int)((me - 1u) * 32u + pipe * 8u);
+                    uint64_t group_mask = 0xffull << group;
+                    int score = 0;
+                    if ((busy & group_mask) == 0) score += 100;
+                    score += (int)idx * 2;
+                    if (me == 1) score += 3;
+                    if (score > best_score) {
+                        best_score = score;
+                        best.me = me;
+                        best.pipe = pipe;
+                        best.idx = idx;
+                        best.slot = slot;
+                    }
+                }
+            }
+        }
+        if (best_score < 0) {
+            qerr(q, "GPU compute: no free HQD slot (busy 0x%016llx)",
+                 (unsigned long long)busy);
+            return -1;
+        }
+        uint32_t vqid = best.slot + 1u;
+        if (vqid >= GC_VQID_MAX || vqid_is_set(used_vqid, vqid)) {
+            vqid = GC_VQID_MAX;
+            for (uint32_t v = 0x39; v < GC_VQID_MAX; v++) {
+                if (!vqid_is_set(used_vqid, v)) { vqid = v; break; }
+            }
+            for (uint32_t v = 0; vqid == GC_VQID_MAX && v < GC_VQID_MAX; v++) {
+                if (!vqid_is_set(used_vqid, v)) { vqid = v; break; }
+            }
+        }
+        if (vqid == GC_VQID_MAX) {
+            qerr(q, "GPU compute: no free VQID");
+            return -1;
+        }
+        best.vqid = vqid;
+        best.magic = 0;
+    }
+
+    *out = best;
+    cr_log("GPU compute: picked %s slot %u tuple (%u,%u,%u) vqid 0x%x "
+           "(busy 0x%016llx)",
+           best.magic ? "magic" : "direct", best.slot,
+           best.me, best.pipe, best.idx, best.vqid,
+           (unsigned long long)busy);
+    return 0;
+}
+
 static int verify_queue_object(gpu_compute_t *q)
 {
     if (!q->have_ctx) return 0;
@@ -318,16 +598,16 @@ static int verify_queue_object(gpu_compute_t *q)
     uint64_t table = 0, qobj = 0;
     if (kread64(q->ctx + GC_CTX_QUEUE_TABLE_OFF, &table) != 0 ||
         !kernel_ptr_ok(table) ||
-        kread64(table + (uint64_t)GC_QUEUE_SLOT * 8u, &qobj) != 0 ||
+        kread64(table + (uint64_t)q->q_slot * 8u, &qobj) != 0 ||
         !kernel_ptr_ok(qobj)) {
         qerr(q, "GPU compute: create returned success but ctx queue slot %u is empty "
-                "(queue-owner gate?)", GC_QUEUE_SLOT);
+                "(queue-owner gate?)", q->q_slot);
         return -1;
     }
 
     q->qobj = qobj;
     uint32_t busy = 0;
-    (void)kread32(q->ctx + GC_CTX_QUEUE_BUSY_OFF + (uint64_t)GC_QUEUE_SLOT * 4u, &busy);
+    (void)kread32(q->ctx + GC_CTX_QUEUE_BUSY_OFF + (uint64_t)q->q_slot * 4u, &busy);
     qlog(q, "GPU compute: queue object 0x%llx busy=%u", (unsigned long long)qobj, busy);
 
     if (q->verbose) {
@@ -386,15 +666,37 @@ static void release_gfx_owner(gpu_compute_t *q)
 
 static int queue_create(gpu_compute_t *q)
 {
+    struct queue_pick pick;
+    if (pick_queue_tuple(q, &pick) != 0)
+        return -1;
+    q->q_me = pick.me;
+    q->q_pipe = pick.pipe;
+    q->q_idx = pick.idx;
+    q->q_slot = pick.slot;
+    q->q_vqid = pick.vqid;
+    q->q_magic = pick.magic;
+
     struct owner_guard og;
     owner_guard_begin(q, &og);
 
     struct gc_queue_create_arg arg;
     memset(&arg, 0, sizeof arg);
-    arg.magic1 = GC_MAGIC1;
-    arg.magic2 = GC_MAGIC2;
-    arg.magic3 = GC_MAGIC3;
-    arg.token = GC_TOKEN;
+    if (q->q_magic == 1) {
+        arg.word0 = GC_MAGIC1;
+        arg.word1 = GC_MAGIC2;
+        arg.word2 = GC_MAGIC3;
+        arg.word3 = GC_TOKEN;
+    } else if (q->q_magic == 2) {
+        arg.word0 = GC_MAGIC2_0;
+        arg.word1 = GC_MAGIC2_1;
+        arg.word2 = GC_MAGIC2_2;
+        arg.word3 = GC_MAGIC2_3;
+    } else {
+        arg.word0 = q->q_me;
+        arg.word1 = q->q_pipe;
+        arg.word2 = q->q_idx;
+        arg.word3 = q->q_vqid;
+    }
     arg.ring_va = q->ring_va;
     arg.rptr_va = q->rptr_va;
     arg.mmio_base = 0;
@@ -403,27 +705,13 @@ static int queue_create(gpu_compute_t *q)
     arg.eop_va = q->eop_va;
     arg.eop_size = EOP_BYTES;
 
+    struct ctx_gate gate = ctx_gate_enter(q);
     errno = 0;
     int rc = ioctl(q->fd, GC_IOCTL_QUEUE_CREATE, &arg);
     int ierr = errno;
+    ctx_gate_leave(q, gate);
     owner_guard_end(q, &og);
-    if (!q->have_ctx && q->have_softc) {
-        /* The queue ioctl's generic entry path just claimed the GC gfx-ring
-           owner for our context. Recover our kernel ctx pointer from it if the
-           client-slot scan above did not find it, so we can release the owner
-           immediately below and read our queue table. */
-        uint64_t owner = 0;
-        if (kread64(q->softc + GC_GFX_OWNER_OFF, &owner) == 0 &&
-            kernel_ptr_ok(owner)) {
-            uint32_t cpid = 0;
-            (void)kread32(owner + GC_CTX_PID_OFF, &cpid);
-            q->ctx = owner;
-            q->have_ctx = 1;
-            cr_log("GPU compute: adopted ctx 0x%llx (pid %u) from gfx owner",
-                   (unsigned long long)owner, cpid);
-        }
-    }
-    release_gfx_owner(q);
+    if (!gate.active) release_gfx_owner(q);
 
     if (rc != 0) {
         qerr(q, "GPU compute: queue create ioctl failed: rc=%d errno=%d (%s)",
@@ -440,9 +728,10 @@ static int queue_create(gpu_compute_t *q)
         return -1;
     }
 
-    cr_log("GPU compute: queue ready (magic set1 -> me=%u pipe=%u queue=%u slot=%u) "
-           "ring=0x%llx rptr=0x%llx eop=0x%llx",
-           GC_QUEUE_ME, GC_QUEUE_PIPE, GC_QUEUE_IDX, GC_QUEUE_SLOT,
+    cr_log("GPU compute: queue ready (%s tuple me=%u pipe=%u queue=%u "
+           "slot=%u vqid=0x%x) ring=0x%llx rptr=0x%llx eop=0x%llx",
+           q->q_magic ? "magic" : "direct",
+           q->q_me, q->q_pipe, q->q_idx, q->q_slot, q->q_vqid,
            (unsigned long long)q->ring_va, (unsigned long long)q->rptr_va,
            (unsigned long long)q->eop_va);
     return 0;
@@ -450,14 +739,23 @@ static int queue_create(gpu_compute_t *q)
 
 static int queue_destroy(gpu_compute_t *q)
 {
-    struct gc_queue_destroy_arg arg = { GC_MAGIC1, GC_MAGIC2, GC_MAGIC3 };
+    struct gc_queue_destroy_arg arg;
+    if (q->q_magic == 1) {
+        arg.dword0 = GC_MAGIC1; arg.dword1 = GC_MAGIC2; arg.dword2 = GC_MAGIC3;
+    } else if (q->q_magic == 2) {
+        arg.dword0 = GC_MAGIC2_0; arg.dword1 = GC_MAGIC2_1; arg.dword2 = GC_MAGIC2_2;
+    } else {
+        arg.dword0 = q->q_me; arg.dword1 = q->q_pipe; arg.dword2 = q->q_idx;
+    }
     struct owner_guard og;
     owner_guard_begin(q, &og);
+    struct ctx_gate gate = ctx_gate_enter(q);
     errno = 0;
     int rc = ioctl(q->fd, GC_IOCTL_QUEUE_DESTROY, &arg);
     int ierr = errno;
+    ctx_gate_leave(q, gate);
     owner_guard_end(q, &og);
-    release_gfx_owner(q);
+    if (!gate.active) release_gfx_owner(q);
     q->active = 0;
     q->qobj = 0;
     if (rc != 0) {
@@ -552,11 +850,65 @@ gpu_compute_t *gpu_compute_open(int gc_fd, int verbose,
     return q;
 }
 
+/* The 14.42 kernel's GC context teardown walks the softc gfx-owner stack
+   (softc+0x412a8/0x412b0) and, for a non-owner client with a live suspend
+   slot, installs the closing context as gfx owner instead of the next owner,
+   leaving the running game with a stale owner pointer and corrupted flags.
+   Detach ourselves cleanly before close(): pop our context from the owner
+   stack, restore the remaining owner (or clear if none), free our suspend
+   slot and zero ctx+0x188 so close() skips that teardown path entirely. */
+static void session_detach(gpu_compute_t *q)
+{
+    if (!q || !q->have_softc || !q->have_ctx || !q->ctx) return;
+    uint64_t softc = q->softc;
+    uint64_t ctx = q->ctx;
+    uint64_t head = 0, next = 0;
+    if (kread64(softc + GC_OWNER_LIST_OFF, &head) != 0) return;
+    if (head != ctx) {
+        qlog(q, "GPU compute: ctx 0x%llx is not owner-list head 0x%llx; "
+                "leaving kernel teardown", (unsigned long long)ctx,
+             (unsigned long long)head);
+        return;
+    }
+    (void)kread64(softc + GC_OWNER_LIST_TAIL_OFF, &next);
+    if (!kernel_ptr_ok(next)) next = 0;
+
+    (void)kwrite64(softc + GC_OWNER_LIST_OFF, next);
+    (void)kwrite64(softc + GC_OWNER_LIST_TAIL_OFF, 0);
+    if (next) {
+        uint32_t next_pid = 0;
+        (void)kread32(next + GC_CTX_PID_OFF, &next_pid);
+        (void)kwrite64(softc + GC_GFX_OWNER_OFF, next);
+        (void)kwrite64(softc + GC_GFX_RING_OWNER_OFF, next);
+        (void)kwrite32(softc + GC_OWNER_PID_OFF, next_pid);
+    } else {
+        (void)kwrite64(softc + GC_GFX_OWNER_OFF, 0);
+        (void)kwrite64(softc + GC_GFX_RING_OWNER_OFF, 0);
+        (void)kwrite32(softc + GC_OWNER_PID_OFF, 0);
+        (void)kwrite64(softc + 0x412a0ull, 0);
+    }
+
+    uint64_t slot = 0;
+    if (kread64(ctx + GC_CTX_SUSPEND_OFF, &slot) == 0 && slot) {
+        int valid = 0;
+        for (unsigned i = 0; i < GC_SUSPEND_SLOT_COUNT; i++) {
+            if (slot == softc + GC_SUSPEND_SLOTS_OFF + i * GC_SUSPEND_SLOT_STRIDE) {
+                valid = 1;
+                (void)kwrite32(slot, 0);
+                break;
+            }
+        }
+        if (valid)
+            (void)kwrite64(ctx + GC_CTX_SUSPEND_OFF, 0);
+    }
+}
+
 void gpu_compute_close(gpu_compute_t *q)
 {
     if (!q) return;
     if (q->active)
         (void)queue_destroy(q);
+    session_detach(q);
     if (q->region && q->region != MAP_FAILED)
         munmap(q->region, q->region_len);
     if (q->shm_fd >= 0)
@@ -603,12 +955,22 @@ int gpu_compute_submit(gpu_compute_t *q, const uint32_t *pm4, size_t dwords)
     flush_range(q->ring + start, dwords * sizeof(uint32_t));
 
     uint32_t next_wptr = start + (uint32_t)dwords;
-    struct gc_queue_doorbell_arg db = { GC_MAGIC1, GC_MAGIC2, GC_MAGIC3, next_wptr };
+    struct gc_queue_doorbell_arg db;
+    if (q->q_magic == 1) {
+        db.dword0 = GC_MAGIC1; db.dword1 = GC_MAGIC2; db.dword2 = GC_MAGIC3;
+    } else if (q->q_magic == 2) {
+        db.dword0 = GC_MAGIC2_0; db.dword1 = GC_MAGIC2_1; db.dword2 = GC_MAGIC2_2;
+    } else {
+        db.dword0 = q->q_me; db.dword1 = q->q_pipe; db.dword2 = q->q_idx;
+    }
+    db.wptr = next_wptr;
 
+    struct ctx_gate gate = ctx_gate_enter(q);
     errno = 0;
     int rc = ioctl(q->fd, GC_IOCTL_QUEUE_DOORBELL, &db);
     int ierr = errno;
-    release_gfx_owner(q);
+    ctx_gate_leave(q, gate);
+    if (!gate.active) release_gfx_owner(q);
     if (rc != 0) {
         qerr(q, "GPU compute: doorbell ioctl failed: ring[%u..%u) rc=%d errno=%d (%s)",
              start, next_wptr, rc, ierr, strerror(ierr));
