@@ -68,7 +68,10 @@ Build tested successfully: `build/CheatRunner-ng.elf` (64-bit PIE x86-64 ELF, st
 ### CI and releases
 
 - `.github/workflows/ci.yml` runs on every push and pull request: host parser/engine tests against the real `ps-game-patch` XML files, dashboard JavaScript syntax check, and a full PS5 ELF build with the 14.42 SDK, uploading the ELF as an artifact.
-- `.github/workflows/release.yml` runs on version tags (`v*`): runs the same tests, builds the ELF, writes its SHA-256, and publishes a GitHub Release with both files attached.
+- `.github/workflows/release.yml` publishes releases in two ways:
+  - **Manual from Actions:** open **Actions → Release → Run workflow**, pick the branch, choose a `channel` (`stable`, `beta`, `alpha`, `rc`), optionally enter a `version` and toggle `draft`. Leave `version` empty to auto-increment from the latest stable tag `vX.Y.Z`; for non-stable channels a base version automatically gets `-<channel>.<run_number>` appended (e.g. `0.2.0-beta.12`). The workflow runs the tests, builds the ELF with that version embedded, writes its SHA-256, creates the tag/release, marks non-stable builds as prereleases, and attaches `CheatRunner-ng.elf` and `CheatRunner-ng.elf.sha256`.
+  - **Tag push:** pushing a semver tag such as `v0.2.0` (stable) or `v0.2.0-beta.1` (prerelease) runs the same test/build/release pipeline.
+- Build version can be overridden locally with `make VERSION=0.2.0` (used by the release workflow so the binary reports the released version).
 
 ---
 

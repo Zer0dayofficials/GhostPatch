@@ -8,7 +8,7 @@
 # PS5_PAYLOAD_SDK must point to a ps5-payload-sdk that has 14.42 support
 # (ps5-payload-dev/sdk master, crt/kernel.c case 0x14420000).
 
-VERSION := 0.1.0
+VERSION ?= 0.1.0
 BUILD   := build
 TARGET  := $(BUILD)/CheatRunner-ng.elf
 
@@ -31,7 +31,7 @@ STRIP  := $(SDK_ROOT)/bin/prospero-strip
 SRC_C  := $(wildcard src/*.c)
 HDRS   := $(wildcard src/*.h)
 OBJS   := $(patsubst src/%.c,$(BUILD)/obj/%.o,$(SRC_C))
-CFLAGS := -O2 -Wall -Wextra -Werror -pthread -I$(BUILD) -Isrc -DCHEATRUNNER_VERSION=\"$(VERSION)\"
+CFLAGS := -O2 -Wall -Wextra -Werror -pthread -I$(BUILD) -Isrc -DCHEATRUNNER_VERSION=\"$(VERSION)\" -DCR_VERSION=\"$(VERSION)\"
 LDFLAGS := -pthread -Wl,--gc-sections
 
 .PHONY: all clean test

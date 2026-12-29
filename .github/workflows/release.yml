@@ -4,11 +4,150 @@ on:
   push:
     tags:
       - "v*"
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: "Release channel"
+        required: true
+        default: stable
+        type: choice
+        options:
+          - stable
+          - beta
+          - alpha
+          - rc
+      version:
+        description: "Version (e.g. 0.2.0 or 0.2.0-beta.1). Leave empty to auto-bump from the latest stable tag."
+        required: false
+        default: ""
+        type: string
+      draft:
+        description: "Create the GitHub release as a draft"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      channel: ${{ steps.meta.outputs.channel }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      draft: ${{ steps.meta.outputs.draft }}
+      name: ${{ steps.meta.outputs.name }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_CHANNEL: ${{ github.event.inputs.channel || 'stable' }}
+          INPUT_VERSION: ${{ github.event.inputs.version || '' }}
+          INPUT_DRAFT: ${{ github.event.inputs.draft || 'false' }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+
+          channel="$(printf '%s' "$INPUT_CHANNEL" | tr '[:upper:]' '[:lower:]' | xargs)"
+          case "$channel" in
+            stable|beta|alpha|rc) ;;
+            *) echo "Invalid release channel: $channel" >&2; exit 1 ;;
+          esac
+
+          if [ "$EVENT_NAME" = "push" ]; then
+            if [[ ! "$REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Tag $REF_NAME is not a semver release tag (vX.Y.Z[-suffix])" >&2
+              exit 1
+            fi
+            version="${REF_NAME#v}"
+            tag="$REF_NAME"
+            draft=false
+            prerelease=false
+            [[ "$version" == *-* ]] && prerelease=true
+            case "$version" in
+              *-beta*)  channel=beta ;;
+              *-alpha*) channel=alpha ;;
+              *-rc*)    channel=rc ;;
+              *-*)      channel=prerelease ;;
+              *)        channel=stable ;;
+            esac
+          else
+            draft="$(printf '%s' "$INPUT_DRAFT" | tr '[:upper:]' '[:lower:]')"
+            case "$draft" in true|false) ;; *) draft=false ;; esac
+
+            version="${INPUT_VERSION#v}"
+            version="$(printf '%s' "$version" | xargs)"
+            if [ -n "$version" ] && [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+              echo "Invalid version '$version' (expected X.Y.Z or X.Y.Z-suffix)" >&2
+              exit 1
+            fi
+
+            if [ -z "$version" ]; then
+              current="$(sed -n 's/^#define CR_VERSION "\(.*\)"/\1/p' src/version.h | head -n1)"
+              current="${current:-0.1.0}"
+              latest_stable="$(git tag --list 'v*' | sed 's/^v//' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n1 || true)"
+              if [ -n "$latest_stable" ]; then
+                IFS=. read -r major minor patch <<< "$latest_stable"
+                base="${major}.${minor}.$((patch + 1))"
+              else
+                base="$current"
+              fi
+              if [ "$channel" = "stable" ]; then
+                version="$base"
+              else
+                version="${base}-${channel}.${RUN_NUMBER}"
+              fi
+            else
+              if [ "$channel" = "stable" ]; then
+                if [[ "$version" == *-* ]]; then
+                  echo "Stable releases require a version without a prerelease suffix (got $version)" >&2
+                  exit 1
+                fi
+              elif [[ "$version" != *-* ]]; then
+                version="${version}-${channel}.${RUN_NUMBER}"
+              elif [[ "$version" != *-"$channel"* ]]; then
+                echo "Version prerelease suffix does not match channel '$channel': $version" >&2
+                exit 1
+              fi
+            fi
+
+            tag="v${version}"
+            prerelease=false
+            [[ "$version" == *-* ]] && prerelease=true
+          fi
+
+          name="CheatRunner-ng ${tag}"
+          if [ "$channel" != "stable" ]; then
+            name="${name} (${channel})"
+          fi
+
+          if git rev-parse -q --verify "refs/tags/${tag}" >/dev/null 2>&1; then
+            tag_commit="$(git rev-list -n1 "refs/tags/${tag}")"
+            if [ "$tag_commit" != "${GITHUB_SHA}" ]; then
+              echo "Tag ${tag} already exists at ${tag_commit}, not at ${GITHUB_SHA}; choose another version" >&2
+              exit 1
+            fi
+          fi
+
+          {
+            echo "version=${version}"
+            echo "tag=${tag}"
+            echo "channel=${channel}"
+            echo "prerelease=${prerelease}"
+            echo "draft=${draft}"
+            echo "name=${name}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release metadata: ${name} (tag=${tag}, version=${version}, channel=${channel}, prerelease=${prerelease}, draft=${draft})"
+
   test:
     runs-on: ubuntu-24.04
     steps:
@@ -29,8 +168,10 @@ jobs:
           node --check "$RUNNER_TEMP/ui.js"
 
   release:
-    needs: test
+    needs: [prepare, test]
     runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
     steps:
       - uses: actions/checkout@v4
 
@@ -50,7 +191,7 @@ jobs:
       - name: Build release ELF
         run: |
           make clean
-          make -j"$(nproc)"
+          make -j"$(nproc)" VERSION="$VERSION"
           sha256sum build/CheatRunner-ng.elf > build/CheatRunner-ng.elf.sha256
           file build/CheatRunner-ng.elf
           cat build/CheatRunner-ng.elf.sha256
@@ -58,6 +199,11 @@ jobs:
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: ${{ needs.prepare.outputs.name }}
+          target_commitish: ${{ github.sha }}
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          draft: ${{ needs.prepare.outputs.draft == 'true' }}
           files: |
             build/CheatRunner-ng.elf
             build/CheatRunner-ng.elf.sha256
